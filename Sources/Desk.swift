@@ -36,6 +36,10 @@ final class Desk: ObservableObject {
     @Published var advice = ""
     @Published var detail = "从叫分前连接，自动识别并记牌"
     @Published var automatic = false
+    @Published private(set) var route =
+        InputRoute(rawValue: UserDefaults.standard.string(forKey: "clickRoute") ?? "") ?? .background
+    @Published private(set) var clickAllowed = WindowInput.hasAccess
+    @Published private(set) var receipt = ""
     @Published var showingPermission = false
     @Published var editingRound = false
     @Published var focusBand = "hand"
@@ -144,6 +148,8 @@ final class Desk: ObservableObject {
     }
 
     private let input = WindowInput()
+    // 只保存 OCR 忙碌期间被新帧替换的短片段，最多 4 张。不能把这些旧帧用作点击坐标。
+    private var skipped = [(image: CGImage, stamp: TimeInterval, revision: Int)]()
     private var observer = RoundObserver()
     private var previous: Scene?
     private var lastScene: Scene?
@@ -167,6 +173,26 @@ final class Desk: ObservableObject {
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     var region: CGRect? { regions[focusBand] }
 
+    // 建议只用当前已核对的点数映射到底部牌列。同点数优先标记已抬起的牌，避免
+    // 一张 K 的建议把整对 K 都涂亮。视图高亮从不参与实际点击判断。
+    var suggestedCards: Set<Int> {
+        guard !paused, let action, action.state == round, action.reply.command == .play,
+            let wanted = action.reply.cards, !wanted.isEmpty, pendingMove == nil,
+            unmatchedCounts.isEmpty, lastScene?.facts.issue.isEmpty == true,
+            Pack.ordered(cards.map(\.rank)) == round.hand
+        else { return [] }
+        var need = Pack.counts(wanted)
+        var marked = Set<Int>()
+        for i in cards.indices.sorted(by: { cards[$0].box.minY < cards[$1].box.minY }) {
+            let rank = cards[i].rank
+            if need[rank, default: 0] > 0 {
+                marked.insert(i)
+                need[rank, default: 0] -= 1
+            }
+        }
+        return marked.count == wanted.count ? marked : []
+    }
+
     // 画面余量和已入账余量分别展示。未辨明漏牌前，不能用屏幕数字直接改写牌史或喂给模型。
     var unmatchedCounts: [Seat: Int] {
         guard round.phase == .play, let e = lastScene?.facts, !e.settlement, !e.dragging else { return [:] }
@@ -188,6 +214,9 @@ final class Desk: ObservableObject {
             return "本局结束"
         }
         if lastScene?.facts.managed == true { return "托管中 · 继续记牌" }
+        if round.segmentCounts != nil {
+            if let next = round.next { return next == .me ? "轮到我 · 记牌中" : next.label + "行动中" }
+        }
         if !unmatchedCounts.isEmpty {
             return lastScene?.facts.playing == true ? "轮到我 · 正在补记" : "正在核对出牌"
         }
@@ -215,6 +244,7 @@ final class Desk: ObservableObject {
         if automatic { sampler?.event("stop", reason: reason.isEmpty ? "manual" : reason) }
         input.stop()
         automatic = false
+        if !reason.isEmpty { receipt = "" }
         stopReason = reason
         stoppedAt = now
         if !reason.isEmpty { detail = reason }
@@ -251,6 +281,22 @@ final class Desk: ObservableObject {
 
     private static let waitingAccess = "等待系统允许此版本发送点击"
 
+    func updateAccess() {
+        let allowed = WindowInput.hasAccess
+        if allowed != clickAllowed { clickAllowed = allowed }
+        if allowed { permissionReady() }
+        if !allowed && automatic { disarm(Self.waitingAccess) }
+    }
+
+    func chooseRoute(_ value: InputRoute) {
+        guard route != value else { return }
+        if automatic { disarm("点击方式已切换，请重新开启自动操作") }
+        route = value
+        UserDefaults.standard.set(value.rawValue, forKey: "clickRoute")
+        previous = nil
+        receipt = ""
+    }
+
     func permissionReady() {
         // 系统设置返回后，清理旧的权限提示。只更新文字，仍需本人明确开启自动操作。
         if stopReason == Self.waitingAccess { stopReason = "" }
@@ -263,6 +309,11 @@ final class Desk: ObservableObject {
             return
         }
         guard live, !paused, !editingRound, !showingPermission else { return }
+        updateAccess()
+        guard round.segmentCounts == nil else {
+            detail = "中途接入先记牌，下一局可开启自动操作"
+            return
+        }
         guard !warming else {
             detail = "等待文字识别预热完成后再开启"
             return
@@ -272,7 +323,7 @@ final class Desk: ObservableObject {
             showingPermission = true
             return
         }
-        if let problem = input.arm(feed: feed) {
+        if let problem = input.arm(feed: feed, route: route) {
             disarm(problem)
             return
         }
@@ -281,13 +332,16 @@ final class Desk: ObservableObject {
         stopReason = ""
         stableFailures = 0
         automatic = true
-        sampler?.event("arm")
+        sampler?.event("arm", reason: route.rawValue)
+        receipt = "已绑定选中窗口"
         lastTime = now
-        detail = "请在 20 秒内切回选中的游戏窗口"
+        detail = route == .foreground ? "请在 20 秒内切回游戏窗口" : "已绑定当前窗口，等待最新画面"
         refresh()
     }
 
     func resetRound() {
+        skipped.removeAll()
+        receipt = ""
         sampler?.finish("reset")
         recording = false
         disarm()
@@ -330,7 +384,7 @@ final class Desk: ObservableObject {
         if !stopReason.isEmpty && now - stoppedAt < 4 {
             detail = stopReason
         } else if automatic && !input.ready {
-            detail = "请在 20 秒内切回所选窗口"
+            detail = route == .foreground ? "请在 20 秒内切回所选窗口" : "等待按键松开与新画面"
         } else {
             detail = value
         }
@@ -388,7 +442,7 @@ final class Desk: ObservableObject {
         }
     }
 
-    private func consume(_ scene: Scene, frame: CGImage, capture: TimeInterval) {
+    private func consume(_ scene: Scene, frame: CGImage, capture: TimeInterval, recovered: BurstMove? = nil) {
         lastTime = now
         image = frame
         cards = scene.hand
@@ -427,11 +481,14 @@ final class Desk: ObservableObject {
         }.joined(separator: "   ·   ")
         note = Self.hint(scene.hand, manual: regions["hand"] != nil)
         if paused { return }
-        let prior = previous
+        let prior = recovered == nil ? previous : nil
         let stable = !live || (prior.map { scene.matches($0) } ?? false)
         previous = scene
         do {
-            guard try observer.ingest(e, previous: prior?.facts, sent: pendingMove, live: live) else {
+            guard
+                try observer.ingest(
+                    e, previous: prior?.facts, sent: pendingMove, live: live, recovered: recovered)
+            else {
                 sample(scene, frame, capture, stable: stable)
                 hold("等待同一手牌或余量确认", obstruction: true)
                 refresh()
@@ -459,13 +516,24 @@ final class Desk: ObservableObject {
         }
         sample(scene, frame, capture, stable: stable, conflict: mismatch)
         if round != observer.round {
+            if let sent = pendingMove, sent.before == round {
+                receipt = sent.confirmed(by: observer.round) ? "已从画面确认操作" : "已同步实际牌面"
+            }
+            if let recovered, observer.round.replayedPlays.count > round.replayedPlays.count {
+                sampler?.event("recovered", reason: recovered.seat.label + " " + Pack.display(recovered.cards))
+            }
             if automatic && touched && pendingMove == nil && !e.managed { disarm("选牌期间局面改变，已停止") }
             round = observer.round
             pendingMove = nil
             invalidateAdvice()
         }
+        if round.segmentCounts != nil && automatic {
+            disarm("中途接入只跟踪牌面，自动操作已停止")
+        }
         if round.phase == .end {
             note = "本局结束"
+        } else if let recovered {
+            note = "已回查 " + recovered.seat.label + " " + Pack.display(recovered.cards)
         } else if e.dragging {
             note = "手动选牌中"
         } else if !e.hand.isEmpty && round.hand == e.hand && e.issue.isEmpty {
@@ -513,7 +581,7 @@ final class Desk: ObservableObject {
             return
         }
         guard input.ready else {
-            show("等待游戏窗口回到前台")
+            show(route == .foreground ? "等待游戏窗口回到前台" : "等待窗口就绪")
             return
         }
         guard input.canUse(frame), let stamp = feed.captureTime(of: frame),
@@ -546,6 +614,7 @@ final class Desk: ObservableObject {
             blockedSince = nil
             previous = nil
             touched = true
+            receipt = "已发送选牌 · 等待抬起"
             show("正在核对选牌效果")
         case .commit(let point, let move):
             lastHold = ""
@@ -557,6 +626,7 @@ final class Desk: ObservableObject {
             }
             previous = nil
             pendingMove = move
+            receipt = "已提交 · 等待画面确认"
             pendingTime = now
             touched = false
             show("已提交，等待游戏确认")
@@ -620,12 +690,20 @@ final class Desk: ObservableObject {
         feed.onFrame = { [weak self] frame in
             guard let self else { return }
             if self.image == nil { self.image = frame }
+            if self.pending, !self.paused, self.round.phase == .play,
+                let old = self.mostRecent, old !== frame, let stamp = self.feed.captureTime(of: old)
+            {
+                self.skipped.append((old, stamp, self.epoch))
+                if self.skipped.count > 4 { self.skipped.removeFirst() }
+            }
             self.mostRecent = frame
             if !self.paused { self.request() }
         }
     }
 
     private func reset() {
+        skipped.removeAll()
+        receipt = ""
         epoch += 1
         previous = nil
         lastScene = nil
@@ -674,6 +752,12 @@ final class Desk: ObservableObject {
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         open(url)
+    }
+
+    func showExample() {
+        guard !live, let example = Bundle.main.url(forResource: "opening", withExtension: "png") else { return }
+        open(example)
+        status = "离线示例"
     }
 
     func open(_ url: URL) {
@@ -745,7 +829,7 @@ final class Desk: ObservableObject {
         request()
     }
 
-    // 一次只有一个识别任务。积压时仅保留最新画面，切换来源后丢弃旧任务结果。
+    // 始终先读最新画面。只有余量显示漏牌时才回查队列中刚被覆盖的帧，且不对旧帧运行文字识别。
     private func request() {
         guard let frame = paused ? image : mostRecent else { return }
         if processing {
@@ -757,6 +841,10 @@ final class Desk: ObservableObject {
         let areas = regions
         let expected = round.remaining[.me]
         let knownHand = round.hand
+        let baseline = round
+        let burst = skipped.filter { $0.revision == token && (0...1.7).contains(capture - $0.stamp) }.map(
+            \.image)
+        skipped.removeAll(keepingCapacity: true)
         let learned = samples
         let previewOnly = warming
         processing = true
@@ -767,11 +855,13 @@ final class Desk: ObservableObject {
                     frame, regions: areas, custom: learned, expected: expected, cache: cache, revision: token,
                     knownHand: knownHand, previewOnly: previewOnly)
             }
+            let found = BurstMove.find(
+                in: burst, before: baseline, current: scene, regions: areas, custom: learned)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.processing = false
                 if self.epoch == token, self.warming == previewOnly {
-                    self.consume(scene, frame: frame, capture: capture)
+                    self.consume(scene, frame: frame, capture: capture, recovered: found)
                 }
                 if self.pending {
                     self.pending = false

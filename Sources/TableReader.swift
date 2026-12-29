@@ -268,7 +268,14 @@ enum TableReader {
                 ? readRow(image, px, rect: rect, custom: custom) : []
             // 顺子、连对和炸弹的动效会切断白色牌纸。完整牌框识别失败时独立核对顶部牌角。
             if hits.isEmpty, seat != .me, area.minY > 0.14, area.midY < 0.48 {
-                hits = exposedRow(image, px, rect: rect, custom: custom)
+                // 烟花、花朵和扫光可能把白色牌纸连到背景。单王的识别只依赖一条竖排字形。
+                if (0.095...0.235).contains(area.height), (0.52...1.08).contains(blob.ratio),
+                    let hit = exposedJoker(px, rect: rect)
+                {
+                    hits = [hit]
+                } else {
+                    hits = exposedRow(image, px, rect: rect, custom: custom)
+                }
             }
             guard !hits.isEmpty else { continue }
             if result[seat] != nil { ambiguous.insert(seat) }
@@ -415,8 +422,26 @@ enum TableReader {
         return zip(edges, edges.dropFirst()).allSatisfy({ abs($1 - $0 - pitch) <= 0.16 * pitch }) ? edges : []
     }
 
+    // 动效粘在牌边时，先在左上角小范围尝试几条窄带，再核对完整的竖排字形。
+    // 王炸的第二张会在右边露出另一个 JOK，不能把这种情况降格为单王。
+    private static func exposedJoker(_ px: TablePixels, rect: CGRect) -> RankHit? {
+        let h = rect.height
+        func letterColumn(_ offset: CGFloat) -> RankHit? {
+            let box = CGRect(x: rect.minX + offset * h, y: rect.minY, width: 0.20 * h, height: 0.69 * h)
+            guard let hit = joker(px, box: box, strict: true), hit.score >= 0.74 else { return nil }
+            return hit
+        }
+        for shift in [0.0, 0.055, 0.11, 0.165] {
+            if let hit = letterColumn(shift) {
+                guard letterColumn(shift + 0.29) == nil else { return nil }
+                return hit
+            }
+        }
+        return nil
+    }
+
     // 判定同色的纵排 J、O、K。单独的 J 和花色不应触发王。
-    private static func joker(_ px: TablePixels, box: CGRect) -> RankHit? {
+    private static func joker(_ px: TablePixels, box: CGRect, strict: Bool = false) -> RankHit? {
         let crop = box.integral.intersection(px.bounds)
         guard !crop.isEmpty else { return nil }
         var rows = [CGRect]()
@@ -442,7 +467,50 @@ enum TableReader {
             }
         }
         if !current.isNull { rows.append(current) }
-        rows = rows.filter { $0.height >= 4 }
+        // 圆角和高光常在 J 上方留下约 3% 牌高的孤立小斑点。按实际字高下限过滤，
+        // 颜色也只统计三行字本身，避免下方花朵的红色影响黑色小王。
+        rows = rows.filter { $0.height >= max(4, crop.height * 0.081) }
+        if rows.count >= 3 {
+            for index in 0...min(1, rows.count - 3) {
+                let letters = Array(rows[index...index + 2])
+                let unit = letters.map(\.height).sorted()[1]
+                guard (0.104...0.26).contains(unit / crop.height),
+                    letters.allSatisfy({
+                        (0.63...1.42).contains($0.height / unit) && (0.39...1.55).contains($0.width / unit)
+                            && abs($0.midX - letters[1].midX) < unit * 0.38
+                    }),
+                    letters[0].minY - crop.minY < 0.235 * crop.height,
+                    zip(letters, letters.dropFirst()).allSatisfy({
+                        (0.78...1.58).contains(($1.midY - $0.midY) / unit)
+                    })
+                else { continue }
+                let marks = letters.map { r in Glyph(r) { px.ink[$1 * px.width + $0] != 0 }.match() }
+                guard marks[0].0 == "J", marks[0].1 > 0.69, marks[1].0 == "0", marks[1].1 > 0.70,
+                    marks[2].0 == "K", marks[2].1 > 0.63
+                else { continue }
+                var colors = Set<Bool>()
+                for r in letters {
+                    var red = 0
+                    var total = 0
+                    for y in Int(r.minY)..<Int(r.maxY) {
+                        for x in Int(r.minX)..<Int(r.maxX) {
+                            let value = px.ink[y * px.width + x]
+                            if value > 0 { total += 1 }
+                            if value == 2 { red += 1 }
+                        }
+                    }
+                    guard total > 0, red * 4 < total || red * 4 > 3 * total else { return nil }
+                    colors.insert(red * 2 > total)
+                }
+                guard colors.count == 1, let red = colors.first else { return nil }
+                let area = letters[0].union(letters[1]).union(letters[2])
+                return RankHit(
+                    rank: red ? "大王" : "小王", box: px.norm(area), red: red,
+                    sample: Glyph(area) { px.ink[$1 * px.width + $0] != 0 },
+                    score: marks.map(\.1).reduce(0, +) / 3)
+            }
+        }
+        if strict { return nil }
         guard rows.count >= 3, ink > 0, reds * 4 < ink || reds * 4 > ink * 3,
             rows[0].height < crop.height * 0.36
         else { return nil }

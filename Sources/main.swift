@@ -129,6 +129,9 @@ if CommandLine.arguments.dropFirst().first == "--read" {
     }
     exit(failed ? 1 : 0)
 }
+if CommandLine.arguments.count == 2 && CommandLine.arguments.last == "--internal-click-receiver" {
+    DeliveryReceiver.run()
+}
 let application = NSApplication.shared
 application.setActivationPolicy(.regular)
 let delegate = App()

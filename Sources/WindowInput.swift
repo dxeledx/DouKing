@@ -2,6 +2,26 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+// 定向投递始终绑定系统选择器交付的窗口号和所属进程。切换模式不复用旧的选牌凭据。
+enum InputRoute: String, CaseIterable, Identifiable {
+    case background, direct, foreground
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .background: return "后台点击"
+        case .direct: return "纯定向"
+        case .foreground: return "仅前台"
+        }
+    }
+    var explanation: String {
+        switch self {
+        case .background: return "可以遮挡窗口。目标在后台时给这次点击附加 ⌘ 标记，不移动鼠标。"
+        case .direct: return "只向所选窗口发送普通点击，适合会把 ⌘ 点击解释为快捷操作的客户端。"
+        case .foreground: return "仅当所选窗口在前台且点击位置无遮挡时操作。切走后自动停止。"
+        }
+    }
+}
+
 /// 主线程单击器。只负责投递一对按下/释放事件，牌面和按钮回读由上层处理。
 final class WindowInput {
     var onStop: ((String) -> Void)?
@@ -21,6 +41,8 @@ final class WindowInput {
     private var deadline: TimeInterval = 0
     private var acceptAfter: TimeInterval = 0
     private var pressing = false
+    private var route: InputRoute = .background
+    private var lastAccessCheck: TimeInterval = 0
     private static let panicID = EventHotKeyID(signature: 0x444B_494E, id: 1)
     private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
@@ -39,7 +61,7 @@ final class WindowInput {
     deinit { stop() }
 
     @discardableResult
-    func arm(feed: WindowFeed) -> String? {
+    func arm(feed: WindowFeed, route: InputRoute = .background) -> String? {
         precondition(Thread.isMainThread)
         stop()
         guard #available(macOS 15.2, *) else { return "系统无法确认窗口身份，自动操作需要 macOS 15.2 或更高版本" }
@@ -51,17 +73,19 @@ final class WindowInput {
             stop()
             return "急停键 Control + Option + . 已被占用，未开启自动操作"
         }
+        self.route = route
+        lastAccessCheck = Self.now
         target = selected
         self.feed = feed
         deadline = Self.now + 20
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep],
             reason: "核对投屏窗口与急停状态")
-        // 从 DouKing 打开开关后等待用户自己切回目标。不会调用激活窗口或恢复前台的方法。
+        // 仅前台模式保留失焦即停。后台模式不抢焦点，仍在每次点击前复查原窗口和权限。
         activation = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] event in
-            guard let self, self.ready,
+            guard let self, self.ready, self.route == .foreground,
                 let app = event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                 app.processIdentifier == self.target?.pid
             else { return }
@@ -129,11 +153,18 @@ final class WindowInput {
             interrupt("共享窗口改变、最小化或失去画面，自动操作已停止")
             return
         }
-        if !ready && Self.now > deadline {
+        if Self.now - lastAccessCheck > 1 {
+            lastAccessCheck = Self.now
+            if !Self.hasAccess {
+                interrupt("点击权限已失效，自动操作已停止")
+                return
+            }
+        }
+        if route == .foreground && !ready && Self.now > deadline {
             interrupt("未切回游戏窗口，自动操作已取消")
             return
         }
-        if !Self.foreground(target) {
+        if route == .foreground && !Self.foreground(target) {
             if ready {
                 interrupt("游戏窗口失去焦点，自动操作已停止")
             }
@@ -193,7 +224,7 @@ final class WindowInput {
 
     // 预检仅判断帧是否仍有效。真正投递前仍要再次检查焦点、遮挡、按键和位置。
     func canUse(_ frame: CGImage) -> Bool {
-        guard ready, !pressing, let target, let feed, target == feed.target,
+        guard ready, !pressing, Self.controlsIdle, let target, let feed, target == feed.target,
             let info = feed.info(for: frame), info.time >= acceptAfter
         else { return false }
         return info.bounds == Self.bounds(of: target)
@@ -220,16 +251,31 @@ final class WindowInput {
             interrupt(reason)
             return reason
         }
-        guard
-            Self.foreground(target) && Self.controlsIdle
-                && NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == Int(target.id)
+        let inFront =
+            Self.foreground(target)
+            && NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == Int(target.id)
+        guard Self.controlsIdle, inFront || route != .foreground
         else {
             let reason = "窗口被遮挡、失焦或输入受阻，已停止自动操作"
             interrupt(reason)
             return reason
         }
+        return dispatchPair(
+            target: target, bounds: bounds, position: position, screen: main,
+            command: route == .background && !inFront)
+    }
+
+    private func dispatchPair(
+        target: WindowFeed.Target, bounds: CGRect, position: CGPoint, screen main: NSScreen,
+        command useCommand: Bool
+    ) -> String? {
+        guard Self.hasAccess, Self.bounds(of: target) == bounds,
+            bounds.insetBy(dx: 2, dy: 2).contains(position), !pressing
+        else { return "窗口或权限刚刚变化，未发送点击" }
         // 与棋眸的窗口投递一致，AppKit 将 local.y 按主屏高度翻转。保留窗口号，
         // 不移动鼠标、不生成全局点击，前台判断与事件实际送达之间切窗也不会误点别的应用。
+        // 参考棋眸的窗口模式，仅为非前台窗口的一对事件附加 Command 标记，解决首击
+        // 被 AppKit 用来激活窗口的问题。不合成按键事件，不改变物理键盘或鼠标状态。
         let local = NSPoint(x: position.x - bounds.minX, y: main.frame.maxY - (position.y - bounds.minY))
         guard let source = CGEventSource(stateID: .privateState) else { return "无法创建鼠标事件源" }
         source.localEventsSuppressionInterval = 0
@@ -239,13 +285,14 @@ final class WindowInput {
             guard
                 let ev = NSEvent.mouseEvent(
                     with: down ? .leftMouseDown : .leftMouseUp, location: local,
-                    modifierFlags: [], timestamp: time + (down ? 0 : dwell), windowNumber: Int(target.id),
+                    modifierFlags: useCommand ? .command : [], timestamp: time + (down ? 0 : dwell),
+                    windowNumber: Int(target.id),
                     context: nil,
                     eventNumber: 0, clickCount: 1, pressure: down ? 1 : 0),
                 ev.windowNumber == Int(target.id), let copy = ev.cgEvent?.copy()
             else { return nil }
             copy.setSource(source)
-            copy.flags = []
+            copy.flags = useCommand ? .maskCommand : []
             copy.setIntegerValueField(.mouseEventClickState, value: 1)
             return copy
         }
@@ -262,5 +309,104 @@ final class WindowInput {
             }
         }
         return nil
+    }
+}
+
+// 点击自检只允许向自己刚启动的测试子进程发送一次窗口事件。窗口号从该进程的私有管道
+// 读取，不接受来自文件、命令行或其他进程的目标。它不连接真实游戏也不申请录屏。
+extension WindowInput {
+    static func verifyDelivery(complete: @escaping (String) -> Void) {
+        guard Self.hasAccess, let executable = Bundle.main.executableURL else {
+            complete("还没有点击权限，请先授权。")
+            return
+        }
+        let child = Process()
+        let pipe = Pipe()
+        child.executableURL = executable
+        child.arguments = ["--internal-click-receiver"]
+        child.standardOutput = pipe
+        child.standardInput = FileHandle.nullDevice
+        var sent = false
+        var issue: String?
+        child.terminationHandler = { proc in
+            DispatchQueue.main.async {
+                if proc.terminationReason == .exit && proc.terminationStatus == 0 && sent {
+                    complete("点击自检通过。独立测试窗口已收到一次按下和松开。")
+                } else {
+                    complete(issue ?? "测试窗口没有收到完整点击，请重新检测系统权限。")
+                }
+            }
+        }
+        do { try child.run() } catch {
+            complete("无法启动测试窗口。")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = pipe.fileHandleForReading.availableData
+            let value = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                guard child.isRunning else { return }
+                guard let id = UInt32(value), let screen = NSScreen.screens.first else {
+                    child.terminate()
+                    return
+                }
+                let target = WindowFeed.Target(id: id, pid: child.processIdentifier, generation: -1)
+                guard let rect = Self.bounds(of: target), abs(rect.width - 258) < 2, abs(rect.height - 102) < 2
+                else {
+                    issue = "未确认独立测试窗口，未发送点击。"
+                    child.terminate()
+                    return
+                }
+                let controller = WindowInput()
+                issue = controller.dispatchPair(
+                    target: target, bounds: rect, position: CGPoint(x: rect.midX, y: rect.midY),
+                    screen: screen, command: true)
+                sent = issue == nil
+                if issue != nil { child.terminate() }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { if child.isRunning { child.terminate() } }
+    }
+}
+
+final class DeliveryReceiver: NSView {
+    private var down = false
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    private func matches(_ event: NSEvent) -> Bool {
+        let p = convert(event.locationInWindow, from: nil)
+        return event.window === window && abs(p.x - bounds.midX) < 2 && abs(p.y - bounds.midY) < 2
+            && event.modifierFlags.contains(.command) && event.clickCount == 1
+    }
+    override func mouseDown(with event: NSEvent) {
+        guard !down && matches(event) else { exit(3) }
+        down = true
+    }
+    override func mouseUp(with event: NSEvent) { exit(down && matches(event) ? 0 : 4) }
+    static func run() -> Never {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let w = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 258, height: 102), styleMask: .borderless,
+            backing: .buffered, defer: false)
+        let panel = DeliveryReceiver(frame: w.contentLayoutRect)
+        w.contentView = panel
+        w.title = "DouKing 点击自检"
+        w.backgroundColor = NSColor(srgbRed: 0.04, green: 0.28, blue: 0.23, alpha: 1)
+        let label = NSTextField(labelWithString: "DouKing  ·  点击自检中")
+        label.textColor = .white
+        label.font = .systemFont(ofSize: 15, weight: .semibold)
+        label.sizeToFit()
+        // 中心接收窗不放可操作的子控件。
+        label.setFrameOrigin(NSPoint(x: (258 - label.frame.width) / 2, y: 67))
+        panel.addSubview(label)
+        w.center()
+        w.orderBack(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            print(w.windowNumber)
+            fflush(stdout)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { exit(5) }
+        withExtendedLifetime(w) { app.run() }
+        exit(6)
     }
 }

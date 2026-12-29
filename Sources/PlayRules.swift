@@ -32,6 +32,19 @@ enum PlayRules {
         return Array(order[(12 - count)..<12].reversed())
     }
 
+    // 对 1 至 3 张的跟牌穷举全部合法牌型。两张可能是王炸，不能只用对子判断。
+    // 四张及以上存在更多附件组合，只允许已证明唯一的同长度顺子。
+    static func replies(beating cards: [String], count: Int) -> [[String]] {
+        guard !cards.isEmpty else { return [] }
+        if (1...3).contains(count) {
+            var candidates = order.map { Array(repeating: $0, count: count) }
+            if count == 2 { candidates.append(["大王", "小王"]) }
+            return candidates.filter { legal($0, beating: cards) }
+        }
+        if let only = uniqueStraight(beating: cards, count: count) { return [only] }
+        return []
+    }
+
     // 已按点数从小到大去重，首尾跨度等于张数减一即可判定连续。2 和王不能组成主链。
     private static func consecutive(_ ranks: [Int]) -> Bool {
         guard let first = ranks.first, let last = ranks.last else { return false }

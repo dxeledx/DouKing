@@ -80,6 +80,12 @@ struct RoundState: Equatable {
     var missingBottom = false
     var inferredPasses = Set<Int>()
     var inferredPlays = Set<Int>()
+    var replayedPlays = Set<Int>()
+    // 中途连接的部分牌局从某次已确认的自由领出开始。保留公开张数，不伪造首叫者、
+    // 地主或已经消失的牌。只有取得完整历史时才允许把牌局交给 Max 和自动点击器。
+    var segmentCounts: [Seat: Int]?
+    var savedHistory = [String]()
+    var leadSeat: Seat? { segmentCounts == nil ? landlord : .me }
     var landlord: Seat? {
         guard let first else { return nil }
         if mode == "pure" { return first }
@@ -90,6 +96,7 @@ struct RoundState: Equatable {
     }
     var phase: DealStage {
         if ended || bids == [0, 0, 0] { return .end }
+        if segmentCounts != nil { return remaining.values.contains(0) ? .end : .play }
         guard first != nil else { return .waiting }
         guard landlord != nil else { return .bid }
         guard bottom.count == 3 || missingBottom else { return .reveal }
@@ -103,7 +110,7 @@ struct RoundState: Equatable {
         case .bid: return "叫分"
         case .reveal: return blindOffer ? "亮底前加倍" : "等底牌"
         case .double: return "加倍"
-        case .play: return missingBottom ? "出牌 · 底牌待补" : "出牌"
+        case .play: return segmentCounts != nil ? "中途记牌" : (missingBottom ? "出牌 · 底牌待补" : "出牌")
         case .end: return "已结束"
         }
     }
@@ -112,7 +119,7 @@ struct RoundState: Equatable {
         case .bid: return first?.next(bids.count)
         case .reveal: return blindOffer ? .me : nil
         case .double: return landlord?.next(1 + doubles.count)
-        case .play: return landlord?.next(plays.count)
+        case .play: return leadSeat?.next(plays.count)
         default: return nil
         }
     }
@@ -120,6 +127,10 @@ struct RoundState: Equatable {
         plays.suffix(2).reversed().first { !$0.isEmpty } ?? []
     }
     var remaining: [Seat: Int] {
+        if var counts = segmentCounts {
+            for (i, p) in plays.enumerated() { counts[Seat.me.next(i), default: 0] -= p.count }
+            return counts
+        }
         guard first != nil else { return [:] }
         var counts: [Seat: Int] = [.me: 17, .left: 17, .right: 17]
         if let lord = landlord, !blindOffer {
@@ -129,7 +140,7 @@ struct RoundState: Equatable {
         return counts
     }
     func played(_ seat: Seat) -> [String] {
-        guard let lord = landlord else { return [] }
+        guard let lord = leadSeat else { return [] }
         return plays.enumerated().filter { lord.next($0.offset) == seat }.flatMap(\.element)
     }
     var hand: [String] {
@@ -138,26 +149,32 @@ struct RoundState: Equatable {
     }
     // 两家的未打出牌合计。底牌已包含在地主 20 张中，绝不能再从总数中扣第二次。
     var unseen: [String: Int] {
-        guard initial.count == 17 || (missingBottom && initial.count == 20) else { return [:] }
+        guard segmentCounts == nil, initial.count == 17 || (missingBottom && initial.count == 20) else {
+            return [:]
+        }
         var pool = Pack.full
         for c in hand + plays.flatMap({ $0 }) { pool[c, default: 0] -= 1 }
         return pool
     }
     var records: [(Seat, String)] {
-        guard let first else { return [] }
+        guard let first = first ?? leadSeat else { return [] }
         var rows = [(Seat, String)]()
         for (i, b) in bids.enumerated() { rows.append((first.next(i), b == 0 ? "不叫" : "叫 \(b) 分")) }
-        guard let lord = landlord else { return rows }
-        rows.append((lord, "地主 · 底牌 " + (bottom.isEmpty ? "待识别" : Pack.display(bottom))))
+        guard let lord = leadSeat else { return rows }
+        if segmentCounts != nil {
+            rows.append((.me, "中途接入 · 剩 \(initial.count) 张"))
+        } else {
+            rows.append((lord, "地主 · 底牌 " + (bottom.isEmpty ? "待识别" : Pack.display(bottom))))
+        }
         for (i, d) in doubles.enumerated() { rows.append((lord.next(i + 1), d == 1 ? "加倍" : "不加倍")) }
         for (i, p) in plays.enumerated() {
             let label = p.isEmpty ? "不出" : Pack.display(p)
             let inferred = p.isEmpty ? inferredPasses.contains(i) : inferredPlays.contains(i)
-            rows.append((lord.next(i), label + (inferred ? "（推断）" : "")))
+            rows.append((lord.next(i), label + (inferred ? "（推断）" : (replayedPlays.contains(i) ? "（回查）" : ""))))
         }
         return rows
     }
-    var history: [String] { records.map { $0.0.label + "  " + $0.1 } }
+    var history: [String] { savedHistory + records.map { $0.0.label + "  " + $0.1 } }
     var last: [Seat: String] {
         var result = [Seat: String]()
         for (s, text) in records where !text.hasPrefix("地主") { result[s] = text }
@@ -226,12 +243,12 @@ struct RoundState: Equatable {
         doubles.append(value)
     }
     mutating func play(_ cards: [String]) throws {
-        guard phase == .play, let s = next, let lord = landlord, cards.count <= (remaining[s] ?? 0),
+        guard phase == .play, let s = next, let lord = leadSeat, cards.count <= (remaining[s] ?? 0),
             PlayRules.legal(cards, beating: rival)
         else { throw RoundError("出牌顺序或牌型冲突，请核对") }
         if s == .me && Pack.removing(cards, from: hand) == nil { throw RoundError("所出牌不在本人手牌中") }
         // 公开底牌属于地主。地主已出的同点数优先抵扣，保留未打出的底牌。
-        var reserved = bottom
+        var reserved = segmentCounts == nil ? bottom : []
         for card in played(lord) + (s == lord ? cards : []) {
             if let i = reserved.firstIndex(of: card) { reserved.remove(at: i) }
         }
@@ -250,6 +267,9 @@ struct RoundState: Equatable {
             plays.removeLast()
             inferredPasses.remove(plays.count)
             inferredPlays.remove(plays.count)
+            replayedPlays.remove(plays.count)
+        } else if segmentCounts != nil {
+            self = RoundState()
         } else if !doubles.isEmpty {
             doubles.removeLast()
         } else if !bottom.isEmpty {

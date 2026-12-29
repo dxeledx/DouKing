@@ -1,9 +1,9 @@
 import SwiftUI
 
 enum Felt {
-    static let paper = Color(red: 0.973, green: 0.967, blue: 0.943)
-    static let pine = Color(red: 0.046, green: 0.267, blue: 0.230)
-    static let ink = Color(red: 0.090, green: 0.150, blue: 0.148)
+    static let paper = Color(red: 0.953, green: 0.968, blue: 0.958)
+    static let pine = Color(red: 0.028, green: 0.294, blue: 0.252)
+    static let ink = Color(red: 0.064, green: 0.153, blue: 0.148)
     static let slate = Color(red: 0.336, green: 0.398, blue: 0.382)
     static let vermilion = Color(red: 0.766, green: 0.202, blue: 0.153)
     static let gold = Color(red: 0.952, green: 0.787, blue: 0.473)
@@ -15,7 +15,7 @@ struct DeskView: View {
         let ranks: [String]
     }
     @ObservedObject var desk: Desk
-    @State private var showBoxes = true
+    @AppStorage("showDetectionBoxes") private var showBoxes = false
     @State private var editing: Int?
     @State private var confirmForget = false
     @State private var replacementStarted = false
@@ -24,37 +24,58 @@ struct DeskView: View {
     var body: some View {
         VStack(spacing: 14) {
             header
-            HStack(spacing: 16) {
-                VStack(spacing: 12) {
-                    Group {
-                        if let image = desk.image {
-                            Preview(desk: desk, image: image, showBoxes: showBoxes)
-                        } else {
-                            welcome
+            if desk.image == nil && !desk.live {
+                WelcomeDesk(desk: desk)
+            } else {
+                HStack(spacing: 15) {
+                    VStack(spacing: 12) {
+                        Group {
+                            if let image = desk.image {
+                                Preview(desk: desk, image: image, showBoxes: showBoxes)
+                            } else {
+                                ProgressView("正在接收窗口画面…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .background(.white)
+                            }
                         }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                    .onChange(of: desk.image == nil) { _, empty in
-                        if empty {
-                            editing = nil
-                            openingHand = nil
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .onChange(of: desk.image == nil) { _, empty in
+                            if empty {
+                                editing = nil
+                                openingHand = nil
+                            }
                         }
-                    }
-                    if desk.image != nil {
-                        controls
-                        if !desk.readout.isEmpty {
-                            Text(desk.readout).font(.system(size: 13, weight: .medium))
-                                .lineLimit(1).truncationMode(.middle).foregroundStyle(Felt.pine)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .help(desk.readout)
+                        if desk.image != nil {
+                            controls
+                            if desk.live {
+                                HStack(spacing: 6) {
+                                    Circle().fill(desk.paused ? Color.orange : Felt.pine.opacity(0.7)).frame(
+                                        width: 6, height: 6)
+                                    Text(desk.readout.isEmpty ? "跟踪三家出牌" : desk.readout).font(
+                                        .system(size: 13, weight: .medium)
+                                    )
+                                    .lineLimit(1).truncationMode(.middle).foregroundStyle(Felt.pine)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .help(desk.readout)
+                                    if !desk.receipt.isEmpty {
+                                        Text(desk.receipt).font(.caption.weight(.medium)).foregroundStyle(
+                                            Felt.pine
+                                        ).lineLimit(1)
+                                    }
+                                }.frame(height: 16)
+                            }
                         }
+                        hand
                     }
-                    hand
+                    PlayPanel(desk: desk)
                 }
-                PlayPanel(desk: desk)
             }
         }
+        .onAppear { desk.updateAccess() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            desk.updateAccess()
+        }
+        .onChange(of: desk.showingPermission) { _, visible in if !visible { desk.updateAccess() } }
         .sheet(isPresented: $desk.editingRound) {
             RoundEditor(
                 original: desk.round, visibleHand: desk.cards.map(\.rank), visibleBottom: desk.detectedBottom,
@@ -74,8 +95,8 @@ struct DeskView: View {
                 desk.showingPermission = false
             }
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 18)
+        .padding(.horizontal, 19)
+        .padding(.top, 8).padding(.bottom, 17)
         .foregroundStyle(Felt.ink)
         .background(Felt.paper)
         .environment(\.colorScheme, .light)
@@ -89,13 +110,10 @@ struct DeskView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: "crown.fill")
-                .font(.system(size: 18))
-                .foregroundStyle(Felt.gold)
-                .frame(width: 34, height: 34)
-                .background(Felt.pine, in: RoundedRectangle(cornerRadius: 9))
-            Text("DouKing").font(.system(size: 23, weight: .bold, design: .serif))
-                .foregroundStyle(Felt.pine).fixedSize()
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable().interpolation(.high).frame(width: 43, height: 43)
+            Text("DouKing").font(.system(size: 23, weight: .bold, design: .rounded))
+                .tracking(-0.6).foregroundStyle(Felt.pine).fixedSize()
             Divider().frame(height: 18).padding(.horizontal, 4)
             Circle().fill(desk.paused ? .orange : (desk.live ? .green : Felt.slate.opacity(0.6)))
                 .frame(width: 7, height: 7)
@@ -112,7 +130,11 @@ struct DeskView: View {
             Button {
                 desk.showingPermission = true
             } label: {
-                Label("权限", systemImage: "lock.shield")
+                Label(
+                    desk.clickAllowed ? "点击已授权" : "点击待授权",
+                    systemImage: desk.clickAllowed ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
+                )
+                .foregroundStyle(desk.clickAllowed ? Felt.pine : Color(red: 0.62, green: 0.32, blue: 0.03))
             }
             .buttonStyle(DeskButton()).fixedSize()
             .help("检查当前应用的自动操作权限")
@@ -131,67 +153,7 @@ struct DeskView: View {
                 .accessibilityLabel(desk.live ? "断开连接" : "关闭截图")
             }
         }
-        .frame(height: 36)
-    }
-
-    private var welcome: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.064, green: 0.325, blue: 0.273),
-                    Color(red: 0.023, green: 0.180, blue: 0.169),
-                ],
-                startPoint: .topLeading, endPoint: .bottomTrailing)
-            GeometryReader { geo in
-                let d = geo.size.width * 0.74
-                ForEach(0..<3, id: \.self) { index in
-                    Circle().stroke(Felt.gold.opacity(0.095), lineWidth: 1)
-                        .frame(width: d + CGFloat(index * 25), height: d + CGFloat(index * 25))
-                        .position(x: geo.size.width * 0.50, y: geo.size.height * 0.52)
-                }
-            }.accessibilityHidden(true)
-            VStack(spacing: 10) {
-                ZStack {
-                    face("A", "suit.spade.fill", Felt.ink).rotationEffect(.degrees(-19)).offset(x: -53, y: 7)
-                    face("K", "suit.diamond.fill", Felt.vermilion).rotationEffect(.degrees(19)).offset(
-                        x: 53, y: 7)
-                    face("2", "suit.heart.fill", Felt.vermilion)
-                }
-                .frame(height: 130)
-                .accessibilityHidden(true)
-                Text("连接 JJ 斗地主").font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.white)
-                Text("从叫分前开始，选择游戏窗口或手机投屏")
-                    .font(.system(size: 14)).foregroundStyle(.white.opacity(0.80))
-                HStack(spacing: 14) {
-                    if desk.live {
-                        ProgressView().controlSize(.small).colorScheme(.dark)
-                        Text("等待窗口画面").foregroundStyle(.white)
-                    } else {
-                        Button(action: desk.choose) { Label("选择窗口", systemImage: "macwindow") }
-                            .buttonStyle(DeskButton(onFelt: true, primary: true))
-                        Button(action: desk.load) { Label("导入截图", systemImage: "photo") }
-                            .buttonStyle(DeskButton(onFelt: true))
-                    }
-                }
-                .padding(.top, 11)
-            }
-        }
-    }
-
-    private func face(_ rank: String, _ suit: String, _ color: Color) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(LinearGradient(colors: [.white, Felt.paper], startPoint: .top, endPoint: .bottom))
-            RoundedRectangle(cornerRadius: 5).stroke(Felt.pine.opacity(0.16), lineWidth: 0.7).padding(4)
-            Text(rank).font(.system(size: 21, weight: .bold, design: .serif)).offset(x: -19, y: -32)
-            Image(systemName: suit).font(.system(size: 32)).offset(y: 3)
-            Text(rank).font(.system(size: 17, weight: .bold, design: .serif)).rotationEffect(.degrees(180))
-                .offset(x: 19, y: 33)
-        }
-        .foregroundStyle(color)
-        .frame(width: 72, height: 106)
-        .shadow(color: .black.opacity(0.22), radius: 6, y: 4)
+        .frame(height: 43)
     }
 
     private var controls: some View {
@@ -218,7 +180,7 @@ struct DeskView: View {
                     Label("复位", systemImage: "arrow.counterclockwise")
                 }
             }
-            Text("拖选调整区域")
+            Text("拖动框选")
                 .foregroundStyle(Felt.slate)
                 .lineLimit(1)
             Spacer(minLength: 0)
@@ -248,6 +210,11 @@ struct DeskView: View {
                         .background(Felt.pine.opacity(0.09), in: Capsule())
                 }
                 Spacer(minLength: 2)
+                if !desk.suggestedCards.isEmpty {
+                    Label("建议出牌", systemImage: "sparkle").font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Felt.pine).padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(Felt.gold.opacity(0.29), in: Capsule())
+                }
                 Text(desk.note)
                     .font(.system(size: 13))
                     .lineLimit(1).foregroundStyle(Felt.slate)
@@ -279,6 +246,7 @@ struct DeskView: View {
                     .background(Felt.pine.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
                 } else {
                     let width = min(44, (geometry.size.width + 4) / CGFloat(desk.cards.count) - 4)
+                    let suggested = desk.suggestedCards
                     HStack(spacing: 4) {
                         ForEach(Array(desk.cards.enumerated()), id: \.offset) { index, card in
                             Button {
@@ -287,6 +255,13 @@ struct DeskView: View {
                                 editing = index
                             } label: {
                                 tile(card, width: max(1, width))
+                                    .overlay {
+                                        if suggested.contains(index) {
+                                            RoundedRectangle(cornerRadius: 7).strokeBorder(
+                                                Felt.gold, lineWidth: 2.5)
+                                        }
+                                    }
+                                    .offset(y: suggested.contains(index) ? -4 : 0)
                             }
                             .buttonStyle(.plain)
                             .help("点击纠正牌面，记住这种字体")
@@ -342,7 +317,8 @@ struct DeskView: View {
             .minimumScaleFactor(0.58)
             .foregroundStyle(color)
             .frame(width: width, height: 55)
-            .background(.white, in: RoundedRectangle(cornerRadius: 6))
+            .background(wild ? Felt.gold.opacity(0.15) : .white, in: RoundedRectangle(cornerRadius: 7))
+            .shadow(color: Felt.ink.opacity(0.06), radius: 1.5, y: 1)
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(color.opacity(0.15), lineWidth: 0.8))
             .accessibilityLabel(card.rank)
     }

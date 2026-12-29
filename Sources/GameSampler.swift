@@ -125,7 +125,8 @@ final class GameSampler {
         // 第一帧可能还处于结算动画，等到新一局的首帧稳定后才切换目录。
         let newDeal =
             (before.phase == .end && after.phase != .end)
-            || (before.first != nil && before.initial != after.initial && after.first != nil
+            || ((before.first != nil || before.segmentCounts != nil) && before.initial != after.initial
+                && after.first != nil
                 && !before.missingBottom && !after.missingBottom)
         // 记牌器已经按手牌、牌型与余量核对过换局，不再等待两幅整桌像素一致。
         if newDeal { finish("new_deal") }
@@ -190,13 +191,7 @@ final class GameSampler {
             if let click = lastClick, let sent, click.move.before == sent.before && !newDeal {
                 event.linkedClick = click.seq
                 event.decisionID = click.token
-                switch sent.command {
-                case .bid(let n): event.confirmed = after.bids.dropFirst(sent.before.bids.count).first == n
-                case .double(let n):
-                    event.confirmed = after.doubles.dropFirst(sent.before.doubles.count).first == n
-                case .play, .pass:
-                    event.confirmed = after.plays.dropFirst(sent.before.plays.count).first == sent.cards
-                }
+                event.confirmed = sent.confirmed(by: after)
             }
             lastClick = nil
             store.push(event)

@@ -49,7 +49,7 @@ struct AccessCheck: Equatable {
 
     static var panelName: String {
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        return os.majorVersion > 27 || (os.majorVersion == 27 && os.minorVersion >= 3) ? "系统与 App 保护覆盖" : "辅助功能"
+        return os.majorVersion >= 27 ? "设备控制和数据访问" : "辅助功能"
     }
 
     // 只展示当前运行副本的团队和版本，不展示证书中的个人资料。
@@ -78,6 +78,8 @@ struct PermissionSheet: View {
     @State private var message = ""
     @State private var launching = false
     @State private var confirmRestart = false
+    @State private var confirmRepair = false
+    @State private var testing = false
     @State private var requested = Set<AccessCheck.Request>()
     private let signature = AccessCheck.signature
     private let edition = Bundle.main.bundleIdentifier == "io.github.dxeledx.douking" ? "公开版" : "本机版"
@@ -86,6 +88,7 @@ struct PermissionSheet: View {
 
     private func update(_ manual: Bool = false) {
         let latest = AccessCheck.read()
+        desk.updateAccess()
         if latest.post { desk.permissionReady() }
         if latest != check {
             message = latest.post ? latest.guidance : "已检测到权限变化。"
@@ -109,17 +112,44 @@ struct PermissionSheet: View {
     }
 
     private func openSettings() {
-        // 旧系统支持直接定位到辅助功能；若入口不可用则打开隐私与安全性。
+        // 优先使用棋眸相同的系统控制权限入口，新系统显示为「设备控制和数据访问」。
         let base = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
-        if AccessCheck.panelName == "辅助功能" {
-            for link in [
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-                base + "?Privacy_Accessibility",
-            ] {
-                if let pane = URL(string: link), NSWorkspace.shared.open(pane) { return }
-            }
+        for link in [
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            base + "?Privacy_Accessibility",
+        ] {
+            if let pane = URL(string: link), NSWorkspace.shared.open(pane) { return }
         }
         if let pane = URL(string: base) { NSWorkspace.shared.open(pane) }
+    }
+
+    // 只在用户确认后重置本包标识的一项授权。绝不执行全局重置，不能代替用户开启系统开关。
+    private func repair() {
+        guard !WindowInput.hasAccess, let id = Bundle.main.bundleIdentifier,
+            ["local.douking.reader", "io.github.dxeledx.douking"].contains(id)
+        else {
+            update(true)
+            return
+        }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        task.arguments = ["reset", "Accessibility", id]
+        task.terminationHandler = { proc in
+            DispatchQueue.main.async {
+                testing = false
+                requested.removeAll()
+                if proc.terminationStatus == 0 {
+                    message = "旧记录已清理。请点「请求授权」并在系统里确认。"
+                } else {
+                    message = "清理未成功，请在系统设置里移除旧的 DouKing 条目并重新添加当前副本。"
+                }
+            }
+        }
+        testing = true
+        do { try task.run() } catch {
+            testing = false
+            message = "无法打开系统权限工具。"
+        }
     }
 
     private func restart() {
@@ -147,7 +177,7 @@ struct PermissionSheet: View {
             HStack {
                 Label("自动操作权限", systemImage: "lock.shield").font(.title3.bold())
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction).disabled(launching)
+                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction).disabled(launching || testing)
             }
             HStack(spacing: 9) {
                 Image(systemName: check.post ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
@@ -169,6 +199,16 @@ struct PermissionSheet: View {
                 Text(check.guidance)
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("点击方式").fontWeight(.semibold)
+                    Picker("点击方式", selection: Binding(get: { desk.route }, set: desk.chooseRoute)) {
+                        ForEach(InputRoute.allCases) { r in Text(r.label).tag(r) }
+                    }.labelsHidden().pickerStyle(.segmented)
+                }
+                Text(desk.route.explanation).font(.callout).foregroundStyle(Felt.slate)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !message.isEmpty {
                 Text(message).font(.callout).foregroundStyle(Felt.pine).fixedSize(
                     horizontal: false, vertical: true)
@@ -176,8 +216,17 @@ struct PermissionSheet: View {
             HStack {
                 if let needed = check.needed {
                     Button(needed == .accessibility ? "请求授权" : "请求点击权限", action: request)
-                        .disabled(requested.contains(needed))
+                        .disabled(requested.contains(needed) || testing)
                     Button("打开系统设置", action: openSettings)
+                } else {
+                    Button(testing ? "检测中…" : "测试点击") {
+                        testing = true
+                        message = "正在向独立测试窗口发送一次点击，不会操作游戏。"
+                        WindowInput.verifyDelivery { result in
+                            testing = false
+                            message = result
+                        }
+                    }.buttonStyle(.borderedProminent).tint(Felt.pine).disabled(testing)
                 }
                 Button("定位当前应用") { NSWorkspace.shared.activateFileViewerSelecting([app]) }
                 Button("重新检测") { update(true) }
@@ -185,9 +234,19 @@ struct PermissionSheet: View {
                     Button("重新打开本版") { confirmRestart = true }.disabled(launching)
                 }
             }.controlSize(.regular)
+            if !check.post {
+                Button("系统已勾选仍无效？清理本应用的旧授权…") { confirmRepair = true }
+                    .buttonStyle(.link).disabled(testing || launching)
+                    .alert("仅清理 DouKing 的辅助功能记录？", isPresented: $confirmRepair) {
+                        Button("取消", role: .cancel) {}
+                        Button("清理旧记录", role: .destructive, action: repair)
+                    } message: {
+                        Text("清理后需要你在系统中重新授权一次。不会改动录屏权限、棋眸或其他应用。")
+                    }
+            }
         }
         .padding(22).frame(width: 572).background(Felt.paper)
-        .interactiveDismissDisabled(launching)
+        .interactiveDismissDisabled(launching || testing)
         .onReceive(refresh) { _ in update() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             update()

@@ -140,6 +140,48 @@ struct Scene {
     }
 }
 
+// OCR 比采集慢时，短暂的桌面牌可能只出现在两次完整识别之间。回查只保留点数，
+// 不回传旧坐标、点击许可或按钮状态。相邻画面有冲突则继续等待。
+extension BurstMove {
+    static func find(
+        in images: [CGImage], before: RoundState, current: Scene,
+        regions: [String: CGRect], custom: [Glyph]
+    ) -> BurstMove? {
+        let now = current.facts
+        guard !images.isEmpty, before.phase == .play, !current.previewOnly, !now.settlement,
+            !now.dragging, now.issue.isEmpty, !now.bidding, !now.doubling,
+            let seat = before.next, seat != .me, let n = now.remaining[seat],
+            let prior = before.remaining[seat],
+            n < prior, now.hand == before.hand, now.bottom.isEmpty || now.bottom == before.bottom,
+            let other = Seat.allCases.first(where: { $0 != .me && $0 != seat }),
+            now.remaining[other] == before.remaining[other]
+        else { return nil }
+        let shown = now.played[seat] ?? []
+        let count = prior - n - shown.count
+        guard count > 0 else { return nil }
+        var unique: [String]?
+        for image in images.reversed()
+        where image.width == Int(current.dimensions.width) && image.height == Int(current.dimensions.height) {
+            let report = autoreleasepool {
+                Scene.read(
+                    image, regions: regions, custom: custom, expected: before.hand.count,
+                    knownHand: before.hand, previewOnly: true)
+            }
+            let f = report.facts
+            guard f.issue.isEmpty, f.hand == before.hand, f.bottom.isEmpty || f.bottom == before.bottom,
+                f.remaining[seat] == prior - count, f.remaining[other] == before.remaining[other],
+                let cards = f.played[seat], cards.count == count,
+                report.table.played[seat]?.allSatisfy({ $0.score >= 0.72 }) == true,
+                PlayRules.legal(cards, beating: before.rival)
+            else { continue }
+            if let unique, unique != cards { return nil }
+            unique = cards
+        }
+        guard let unique else { return nil }
+        return BurstMove(before: before, seat: seat, cards: unique)
+    }
+}
+
 enum Intent {
     case select(CGPoint)
     case commit(CGPoint, SentMove)

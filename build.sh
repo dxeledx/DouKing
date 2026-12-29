@@ -47,7 +47,7 @@ cp Info.plist "$app/Contents/"
 if (( public )); then
     /usr/bin/plutil -replace CFBundleIdentifier -string io.github.dxeledx.douking "$app/Contents/Info.plist"
 fi
-cp Resources/DouKing.icns "$res/"
+cp Resources/DouKing.icns Examples/opening.png "$res/"
 cp LICENSE "$res/"
 cp -R Licenses "$res/"
 xcrun swiftc -O -j 2 -swift-version 5 -target arm64-apple-macos14.4 Sources/*.swift -o "$app/Contents/MacOS/DouKing"
@@ -78,25 +78,35 @@ if [[ -z "$new_dr" || "$new_dr" == *cdhash* ]]; then
     echo "新版本缺少稳定签名，停止替换" >&2
     exit 1
 fi
-if [[ -d DouKing.app ]]; then
+# 安装到「应用程序」后可在工程内保留同名软链。更新应替换实际安装位置，
+# 不能把软链改回第二份同名应用，否则系统设置和 Dock 可能指向不同副本。
+target="$PWD/DouKing.app"
+if [[ -L "$target" ]]; then
+    if [[ "$(readlink "$target")" != "/Applications/DouKing.app" ]]; then
+        echo "无法确认 DouKing.app 所指的安装位置，已保留原版" >&2
+        exit 1
+    fi
+    target="/Applications/DouKing.app"
+fi
+if [[ -d "$target" ]]; then
     # 原临时签名只允许一次迁移。签名失效、应用损坏或标识不符时不覆盖旧版。
-    codesign --verify --strict -R='identifier "local.douking.reader"' DouKing.app
-    old_info="$(/usr/bin/codesign -dv DouKing.app 2>&1)"
+    codesign --verify --strict -R='identifier "local.douking.reader"' "$target"
+    old_info="$(/usr/bin/codesign -dv "$target" 2>&1)"
     if ! grep -q '^Signature=adhoc$' <<<"$old_info"; then
-        codesign --verify -R="$identity_rule" DouKing.app
+        codesign --verify -R="$identity_rule" "$target"
         # 双向验证可以发现换团队、错用证书或意外改变标识的问题。失败时保留原来的可执行文件。
-        old_dr="$(get_requirement DouKing.app)"
+        old_dr="$(get_requirement "$target")"
         if [[ -z "$old_dr" ]] || ! codesign --verify -R="$old_dr" "$app" ||
-            ! codesign --verify -R="$new_dr" DouKing.app; then
+            ! codesign --verify -R="$new_dr" "$target"; then
             echo "签名与已安装的 DouKing 不兼容，已保留原版" >&2
             exit 1
         fi
     fi
 fi
 # 将旧副本保留到废纸篓，以便必要时恢复。
-if [[ -e DouKing.app ]]; then mv DouKing.app "$stage/Previous.bundle-backup"; fi
-if ! mv "$app" DouKing.app; then
-    if [[ -d "$stage/Previous.bundle-backup" ]]; then mv "$stage/Previous.bundle-backup" DouKing.app; fi
+if [[ -e "$target" ]]; then mv "$target" "$stage/Previous.bundle-backup"; fi
+if ! mv "$app" "$target"; then
+    if [[ -d "$stage/Previous.bundle-backup" ]]; then mv "$stage/Previous.bundle-backup" "$target"; fi
     exit 1
 fi
-du -sh DouKing.app
+du -sh "$target"

@@ -1,6 +1,6 @@
 # 本机编译和下载的推理文件放在安装包，不提交到源码历史。
 .DS_Store
-*.app/
+*.app
 .douking.*/
 .build/
 dist/

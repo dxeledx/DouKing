@@ -83,6 +83,9 @@ struct SampleRound: Encodable {
     let bids, doubles: [Int]
     let inferredPasses: [Int]
     let inferredPlays: [Int]
+    let replayedPlays: [Int]
+    let segmentStart: [String: Int]?
+    let savedHistory: [String]?
     let blindOffer, missingBottom: Bool
     let plays: [[String]]
     let remaining: [String: Int]
@@ -102,6 +105,11 @@ struct SampleRound: Encodable {
         doubles = state.doubles
         inferredPasses = state.inferredPasses.sorted()
         inferredPlays = state.inferredPlays.sorted()
+        replayedPlays = state.replayedPlays.sorted()
+        savedHistory = state.savedHistory.isEmpty ? nil : state.savedHistory
+        segmentStart = state.segmentCounts.map { counts in
+            Dictionary(uniqueKeysWithValues: counts.map { ($0.key.sampleName, $0.value) })
+        }
         blindOffer = state.blindOffer
         missingBottom = state.missingBottom
         plays = state.plays

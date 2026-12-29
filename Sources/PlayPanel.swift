@@ -3,12 +3,13 @@ import SwiftUI
 struct PlayPanel: View {
     @ObservedObject var desk: Desk
     @State private var confirmReset = false
+    @State private var showRoutes = false
 
     private let seats: [Seat] = [.left, .me, .right]
 
     var body: some View {
         GeometryReader { proxy in
-            let compact = proxy.size.height < 525
+            let compact = proxy.size.height < 570
             VStack(spacing: 0) {
                 decision(compact)
                 VStack(spacing: compact ? 7 : 10) {
@@ -28,7 +29,7 @@ struct PlayPanel: View {
                     .strokeBorder(Felt.pine.opacity(0.10), lineWidth: 1)
             )
         }
-        .frame(width: 310)
+        .frame(width: 332)
         .frame(minHeight: 470)
         .foregroundStyle(Felt.ink)
         .alert("重置本局？", isPresented: $confirmReset) {
@@ -40,48 +41,87 @@ struct PlayPanel: View {
     }
 
     private func decision(_ compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 5 : 7) {
+        VStack(alignment: .leading, spacing: compact ? 6 : 9) {
             HStack(spacing: 6) {
-                Image(systemName: "crown.fill").foregroundStyle(Felt.gold)
-                Text("HyperDou-Max").fontWeight(.semibold)
-                Spacer(minLength: 4)
-                Text(desk.round.stage).lineLimit(1).foregroundStyle(Felt.gold)
-                    .help(desk.round.stage)
+                Image(systemName: "suit.spade.fill").foregroundStyle(Felt.gold)
+                Text("HyperDou-Max").font(.system(size: 13, weight: .bold, design: .rounded))
+                Spacer()
+                Text(desk.round.stage).font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Felt.gold).padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(.white.opacity(0.11), in: Capsule())
             }
-            .font(.system(size: 13, weight: .medium))
             Text(desk.decisionTitle)
-                .font(.system(size: compact ? 18 : 20, weight: .semibold))
-                .foregroundStyle(.white.opacity(desk.advice.isEmpty ? 0.78 : 1))
-                .lineLimit(2).minimumScaleFactor(0.78)
+                .font(.system(size: compact ? 20 : 24, weight: .bold, design: .rounded))
+                .foregroundStyle(desk.advice.isEmpty ? Color.white : Felt.gold)
+                .minimumScaleFactor(0.60).lineLimit(2)
                 .textSelection(.enabled).help(desk.decisionTitle)
-            Text(desk.detail)
-                .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.86))
-                .lineLimit(3).fixedSize(horizontal: false, vertical: true)
-                .help(desk.detail)
-            Divider().overlay(.white.opacity(0.18))
-            HStack(spacing: 6) {
-                // 开关反映实际授权状态，等待前台或拒绝权限时由控制层更新。
-                Toggle(
-                    desk.automatic ? "自动操作已开" : "自动操作",
-                    isOn: Binding(get: { desk.automatic }, set: { desk.setAutomatic($0) })
-                )
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(.mint)
-                .font(.system(size: 13, weight: .medium))
-                .disabled(!desk.automatic && (!desk.live || desk.paused))
-                .help(desk.live ? "开启后请切回已连接的游戏窗口" : "连接游戏窗口后可用")
-                Spacer(minLength: 0)
-                Text("急停  Ctrl + Option + .")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(desk.automatic ? Felt.gold : .white.opacity(0.78))
+            Text(desk.detail).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.83))
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true).help(desk.detail)
+            Rectangle().fill(Color.white.opacity(0.15)).frame(height: 1)
+            HStack(spacing: 8) {
+                Toggle("自动操作", isOn: Binding(get: { desk.automatic }, set: { desk.setAutomatic($0) }))
+                    .toggleStyle(.switch).controlSize(.small).tint(.mint)
+                    .disabled(!desk.automatic && (!desk.live || desk.paused))
+                    .help(desk.live ? desk.route.explanation : "连接实时窗口后可开启")
+                Spacer()
+                Button {
+                    showRoutes.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "cursorarrow.click")
+                        Text(desk.route.label)
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold))
+                    }
+                    .foregroundStyle(Color.white).padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                }.buttonStyle(.plain).help(desk.route.explanation)
+                    .popover(isPresented: $showRoutes, arrowEdge: .bottom) { routeOptions }
+            }.font(.system(size: 12, weight: .semibold))
+            if desk.live {
+                HStack {
+                    Label(
+                        desk.automatic ? "自动操作中" : (desk.clickAllowed ? "仅建议" : "点击未授权"),
+                        systemImage: desk.automatic ? "play.fill" : "hand.raised.fill")
+                    Spacer()
+                    Text("急停  ⌃ ⌥ .").fontWeight(.semibold)
+                }.font(.system(size: 11)).foregroundStyle(.white.opacity(0.77))
             }
         }
-        .padding(.horizontal, 15).padding(.vertical, compact ? 10 : 12)
+        .padding(.horizontal, 16).padding(.vertical, compact ? 10 : 13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Felt.pine)
+        .background(
+            LinearGradient(
+                colors: [Felt.pine, Color(red: 0.026, green: 0.202, blue: 0.185)],
+                startPoint: .topLeading, endPoint: .bottomTrailing)
+        )
         .foregroundStyle(.white)
+    }
+
+    private var routeOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("窗口点击方式").font(.headline)
+            ForEach(InputRoute.allCases) { route in
+                Button {
+                    desk.chooseRoute(route)
+                    showRoutes = false
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: desk.route == route ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(desk.route == route ? Felt.pine : Felt.slate)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(route.label).font(.system(size: 13, weight: .semibold))
+                            Text(route.explanation).font(.system(size: 12)).foregroundStyle(Felt.slate)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                    }.padding(9).contentShape(Rectangle())
+                        .background(
+                            desk.route == route ? Felt.pine.opacity(0.07) : .clear,
+                            in: RoundedRectangle(cornerRadius: 9))
+                }.buttonStyle(.plain)
+            }
+            if desk.automatic { Text("切换方式会先停止当前自动操作。").font(.caption).foregroundStyle(Felt.vermilion) }
+        }.frame(width: 292).padding(15).foregroundStyle(Felt.ink)
     }
 
     private func players(_ compact: Bool) -> some View {
@@ -108,7 +148,7 @@ struct PlayPanel: View {
                 .font(.system(size: 12, weight: .medium)).foregroundStyle(Felt.pine)
             }
             HStack(spacing: 6) {
-                Text("座位").frame(width: 63, alignment: .leading)
+                Text("座位").frame(width: 82, alignment: .leading)
                 Text("最近动作")
                 Spacer()
                 Text("剩余")
@@ -120,6 +160,7 @@ struct PlayPanel: View {
                 let move = last[seat] ?? "–"
                 HStack(spacing: 6) {
                     HStack(spacing: 4) {
+                        Circle().fill(active ? Felt.pine : Felt.pine.opacity(0.13)).frame(width: 6, height: 6)
                         Text(seat.label).fontWeight(active ? .bold : .medium)
                         if seat == desk.round.landlord {
                             Text("地主").font(.system(size: 10, weight: .semibold))
@@ -127,7 +168,7 @@ struct PlayPanel: View {
                                 .padding(.vertical, 1).padding(.horizontal, 3)
                                 .background(Felt.gold.opacity(0.79), in: RoundedRectangle(cornerRadius: 3))
                         }
-                    }.frame(width: 63, alignment: .leading)
+                    }.frame(width: 82, alignment: .leading)
                     Text(move).lineLimit(1).minimumScaleFactor(0.83).help(move)
                         .foregroundStyle(move == "不出" ? Felt.slate : Felt.ink)
                     Spacer(minLength: 0)
@@ -152,11 +193,15 @@ struct PlayPanel: View {
         let unseen = desk.round.unseen
         return VStack(spacing: 6) {
             HStack {
-                Text("记牌器").font(.system(size: 13, weight: .semibold))
+                Text("记牌器").font(.system(size: 14, weight: .bold))
                 Spacer()
-                Text(unseen.isEmpty ? "等待手牌" : "手外未出 \(unseen.values.reduce(0, +)) 张")
-                    .font(.system(size: 12)).monospacedDigit().foregroundStyle(Felt.slate)
-                    .help("扣除本人手牌和三家已出牌，包含其他玩家未打出的公开底牌")
+                Text(
+                    unseen.isEmpty
+                        ? (desk.round.segmentCounts == nil ? "等待手牌" : "仅记录接入后的动作")
+                        : "手外未出 \(unseen.values.reduce(0, +)) 张"
+                )
+                .font(.system(size: 12)).monospacedDigit().foregroundStyle(Felt.slate)
+                .help("扣除本人手牌和三家已出牌，包含其他玩家未打出的公开底牌")
             }
             HStack(spacing: 0) {
                 ForEach(Pack.ranks, id: \.self) { rank in
@@ -169,6 +214,15 @@ struct PlayPanel: View {
                         Text(count.map(String.init) ?? "–")
                             .font(.system(size: 13, weight: .semibold)).monospacedDigit()
                             .foregroundStyle(count == 0 ? Felt.slate.opacity(0.46) : Felt.pine)
+                        Capsule().fill(Felt.pine.opacity(0.11)).frame(height: 3)
+                            .overlay(alignment: .leading) {
+                                GeometryReader { g in
+                                    let total = rank.hasSuffix("王") ? 1 : 4
+                                    Capsule().fill(rank == "大王" ? Felt.vermilion : Felt.pine)
+                                        .frame(
+                                            width: g.size.width * CGFloat(max(0, count ?? 0)) / CGFloat(total))
+                                }
+                            }.padding(.horizontal, 1.5)
                     }
                     .frame(maxWidth: .infinity)
                     .help(rank + "  " + (count.map { "手外未出 \($0) 张" } ?? "未识别"))
@@ -183,7 +237,7 @@ struct PlayPanel: View {
         let moves = desk.round.history
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text("本局记录").font(.system(size: 13, weight: .semibold))
+                Text("本局记录").font(.system(size: 14, weight: .bold))
                 Text("\(moves.count)").font(.system(size: 12)).monospacedDigit().foregroundStyle(Felt.slate)
                 Spacer()
                 Button(action: desk.undo) { Label("撤销一手", systemImage: "arrow.uturn.backward") }
