@@ -234,6 +234,23 @@ enum ButtonReader {
             return ring(0.72) >= 18 && ring(1.40) <= 13
         }
 
+        // 最后几秒中心变红，白色倒计时数字常被描边遮住。只检查已通过轮廓
+        // 验证的本家闹钟，不能把对家计时器、红色牌角或旁边的广告当作催促。
+        func redClock(x: CGFloat, y: CGFloat, radius: CGFloat) -> Bool {
+            guard let p = canvas.data?.assumingMemoryBound(to: UInt8.self) else { return false }
+            var red = 0
+            for row in -4...4 {
+                for col in -4...4 {
+                    let u = Int(x * CGFloat(width) + radius * CGFloat(col) / 8)
+                    let v = Int(y * CGFloat(height) - CGFloat(top) + radius * CGFloat(row) / 8)
+                    guard u >= 0, u < width, v >= 0, v < rows else { continue }
+                    let k = (v * width + u) * 4
+                    if p[k] > 165 && p[k + 1] < 103 && p[k + 2] < 96 { red += 1 }
+                }
+            }
+            return red > 25
+        }
+
         func reversedWords() -> [Word] {
             // 白字的描边和渐变会使 Vision 漏字。只在常规识别缺少关键按钮时再读一遍二值化窄带。
             guard let src = canvas.data?.assumingMemoryBound(to: UInt8.self),
@@ -322,6 +339,31 @@ enum ButtonReader {
                     radius: (hintX - left.x) * CGFloat(strip.width) * 0.1)
             {
                 output.rowEnabled = true
+            }
+        }
+        let row = best.map { labels[$0] }
+        if let pass = row.first(where: { $0.action == .pass }) {
+            output.forcedPass = pass.text == "要不起" && output.offered == [.pass] && output.targets[.pass] != nil
+            let hint = row.first(where: { $0.isHint })
+            let cx = output.forcedPass ? pass.x - 0.14 : (pass.x + (hint?.x ?? pass.x + 0.266)) / 2
+            let radius = CGFloat(strip.width) * 0.027
+            if (0.32...0.49).contains(cx), output.rowEnabled, (0.47...0.73).contains(pass.y),
+                strip.clock(x: cx, y: pass.y, radius: radius)
+            {
+                output.clockVisible = true
+                output.clockUrgent = strip.redClock(x: cx, y: pass.y, radius: radius)
+                // 仅取闹钟中心的一至两位数字。闹钟外圈有时会被 Vision 读成括号。
+                let seconds = output.words.compactMap { word -> Int? in
+                    guard abs(word.box.midX - cx) < 0.019, abs(word.box.midY - pass.y) < 0.027,
+                        word.box.width < 0.07, word.score >= 0.30
+                    else { return nil }
+                    let digits = clean(word.text).trimmingCharacters(in: CharacterSet(charactersIn: "()"))
+                    guard (1...2).contains(digits.count), digits.allSatisfy(\.isNumber),
+                        let value = Int(digits), (1...30).contains(value)
+                    else { return nil }
+                    return value
+                }
+                if seconds.count == 1 { output.secondsLeft = seconds[0] }
             }
         }
         return Set(best)

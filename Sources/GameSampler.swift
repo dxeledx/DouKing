@@ -233,11 +233,21 @@ final class GameSampler {
         store.push(event)
     }
 
+    // 限时过牌时没有可信的完整上手，不把这次投递错误地关联到过期的模型请求。
+    func clockPass(_ point: CGPoint, forced: Bool) {
+        guard let id = save(["action"]) else { return }
+        var event = row("clock_pass", frame: id)
+        event.action = "pass"
+        event.reason = forced ? "要不起" : "跟牌目标未恢复"
+        event.point = [point.x, point.y]
+        store.push(event)
+    }
+
     func event(_ name: String, reason: String? = nil) {
         guard active else { return }
         var event = row(name, frame: latest?.id)
         event.reason = reason
-        if name == "timeout" {
+        if name == "timeout" || name == "retry_submit" {
             event.linkedClick = lastClick?.seq
             event.confirmed = false
             lastClick = nil

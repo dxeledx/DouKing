@@ -213,6 +213,13 @@ enum TableReader {
             // 再读同一张牌的点数，不能把仍留在另一侧的上一手归给赢家。
             let counts = countPair(px, buttons: buttons)
             for (seat, n) in counts { result.remaining[seat] = n }
+            // 浅色背景会把牌纸和胜利角标连到一起。仅在对应座位余量归零时，
+            // 用独立的点数带再核对一次，后续仍要与最后一次已知余量逐张匹配。
+            for side in [Seat.left, .right] where counts[side] == 0 && regions[key[side]!] == nil {
+                let long = sideRows(image, px, side: side, custom: custom)
+                let row = long.isEmpty ? shortRow(image, px, side: side, custom: custom) : long
+                if !row.isEmpty { result.played[side] = row }
+            }
             for badge in buttons.words
             where badge.text == "胜利" && badge.score >= 0.5
                 && (0.19...0.45).contains(badge.box.midY) && (0.035...0.16).contains(badge.box.height)
@@ -227,7 +234,9 @@ enum TableReader {
                 }
                 if winners.count == 1 {
                     let row = readRow(image, px, rect: winners[0].rect, custom: custom)
-                    if plausible(row) { result.played[side] = row }
+                    if plausible(row) && (result.played[side]?.count ?? 0) <= row.count {
+                        result.played[side] = row
+                    }
                 }
             }
             // 只认最后一手牌自身的胜利角标；结算列表翻开的对手余牌不是一次出牌。
@@ -362,14 +371,23 @@ enum TableReader {
         // 此时独立搜索头像内侧的牌角，再用同色花色和下方纸面验证。不能仅凭余量补点数。
         if buttons.bids.isEmpty && buttons.doubles.isEmpty && !buttons.settlement {
             for side in [Seat.left, .right]
-            where result[side] == nil && !ambiguous.contains(side)
-                && !buttons.passes.contains(side) && regions[key[side]!] == nil
-            {
-                let hits = shortRow(image, px, side: side, custom: custom)
+            where !buttons.passes.contains(side) && regions[key[side]!] == nil {
+                // 第一行本身也可能恰好是合法的六张顺子，不能在这里短路。先检查换行，
+                // 再用原来的单行识别补上只有一两张的小牌或不同布局的牌桌。
+                var hits = [RankHit]()
+                if result[side] == nil || result[side]?.count == 6 {
+                    hits = sideRows(image, px, side: side, custom: custom)
+                }
+                if hits.isEmpty, result[side] == nil, !ambiguous.contains(side) {
+                    hits = shortRow(image, px, side: side, custom: custom)
+                    if hits.isEmpty { hits = sideJokers(px, side: side) }
+                }
                 if !hits.isEmpty,
+                    (result[side]?.count ?? 0) < hits.count,
                     !hits.contains(where: { hit in
                         regions.values.contains(where: { $0.intersects(hit.box) })
                             || buttonBoxes.contains(where: { $0.intersects(hit.box) })
+                            || hit.box.maxY >= topOfHand
                     })
                 {
                     result[side] = hits
@@ -407,6 +425,81 @@ enum TableReader {
 
     private static func plausible(_ row: [RankHit]) -> Bool {
         !row.isEmpty && row.allSatisfy { $0.score >= 0.686 } && PlayRules.legal(row.map(\.rank), beating: [])
+    }
+
+    // 单王的黑白花纹会与背景连通，整张白牌的外接框不再可靠。以去掉标题栏
+    // 的内容高度确定牌角大小，分别验证 J、O、K 三个字母和颜色，不靠牌量猜王。
+    private static func sideJokers(_ px: TablePixels, side: Seat) -> [RankHit] {
+        let h = px.h * (1 - px.header) * 0.187
+        let x = px.w * (side == .left ? 0.23 : 0.695)
+        let y = px.h * px.header + px.h * (1 - px.header) * 0.212
+        func column(_ start: CGFloat) -> RankHit? {
+            for dx in [0.0, 0.035, 0.06] {
+                let rect = CGRect(x: start + dx * h, y: y, width: 0.20 * h, height: 0.69 * h)
+                if let hit = joker(px, box: rect, strict: true), hit.score >= 0.78,
+                    (0.31...0.52).contains(hit.box.height * px.h / h)
+                {
+                    return hit
+                }
+            }
+            return nil
+        }
+        guard let one = column(x) else { return [] }
+        if let other = column(x + (side == .left ? 0.29 : -0.29) * h) {
+            guard other.rank != one.rank else { return [] }
+            return [one, other].sorted { $0.box.minX < $1.box.minX }
+        }
+        return [one]
+    }
+
+    // JJ 横屏牌桌在头像内侧每六张换行。按内容区定位第一条点数带，避免天空、护栏
+    // 粘到白色牌框，也避免把第一行 J 和下面的 5、花色拼成竖排的“小王”。
+    private static func sideRows(_ image: CGImage, _ px: TablePixels, side: Seat, custom: [Glyph])
+        -> [RankHit]
+    {
+        let content = 1 - px.header
+        let band = CGRect(
+            x: side == .left ? 0.195 : 0.53, y: px.header + content * 0.213,
+            width: 0.27, height: content * 0.064)
+        let top = RankReader.read(image, region: band, custom: custom)
+        guard (4...6).contains(top.count), let first = top.first, let last = top.last else { return [] }
+        let unit = top.map(\.box.height).sorted()[top.count / 2]
+        let pitch = (last.box.midX - first.box.midX) / CGFloat(top.count - 1)
+        let step = pitch * px.w / px.h
+        let y = top.map(\.box.minY).sorted()[top.count / 2]
+        guard (0.033...0.057).contains(unit / content), (0.90...1.65).contains(step / unit),
+            (0.022...0.040).contains(pitch)
+        else { return [] }
+        func aligned(_ hit: RankHit, _ column: Int, _ level: Int) -> Bool {
+            hit.score >= 0.73 && !hit.rank.hasSuffix("王")
+                && abs(hit.box.midX - first.box.midX - CGFloat(column) * pitch) < pitch * 0.20
+                && abs(hit.box.minY - y - CGFloat(level) * step * 1.19) < unit * 0.20
+                && (0.76...1.26).contains(hit.box.height / unit)
+        }
+        guard top.enumerated().allSatisfy({ aligned($1, $0, 0) }) else { return [] }
+        var hits = top
+        // 下一行压住上一行的花色。逐格按首行的真实间距和字高验证，只接收从首列
+        // 连续出现的点数。未换行的列下面是小花色，不能因余量减少就把它读成一张牌。
+        if top.count == 6 {
+            for level in 1...3 {
+                var extra = [RankHit]()
+                for column in 0..<6 {
+                    let cell = CGRect(
+                        x: first.box.midX + (CGFloat(column) - 0.49) * pitch,
+                        y: y + (CGFloat(level) * 1.19 - 0.15) * step,
+                        width: 0.99 * pitch, height: 1.12 * step)
+                    let parts = RankReader.read(image, region: cell, custom: custom)
+                    guard parts.count == 1, let hit = parts.first, aligned(hit, column, level) else { break }
+                    extra.append(hit)
+                }
+                hits += extra
+                if extra.count < 6 { break }
+            }
+        }
+        // 三带一的附件可比三张主体更大（例如 3337），按牌型和实际字距校验。
+        // 保留视觉顺序与原始框，进入记牌器后再统一按点数排序。
+        guard plausible(hits), Pack.valid(hits.map(\.rank)) else { return [] }
+        return hits
     }
 
     private static func shortRow(_ image: CGImage, _ px: TablePixels, side: Seat, custom: [Glyph]) -> [RankHit]
@@ -727,15 +820,19 @@ enum TableReader {
             .intersection(px.bounds)
         let probe = Int(box.midY) * px.width + Int(box.maxX - box.width * 0.14)
         let dark = px.shade.indices.contains(probe) && px.shade[probe] < 160
-        let row = RankReader.read(image, region: px.norm(area), custom: custom, dimmed: dark)
-        if let hit = row.first, hit.score >= 0.735 { return hit }
+        // 底牌变灰后，下面的黑桃有时比上面的数字更清楚，不能把花色认成 A，
+        // 令同一局一直卡在底牌冲突。竖版只接收起笔在牌面上段的点数。
+        let hit = RankReader.read(image, region: px.norm(area), custom: custom, dimmed: dark).first {
+            horizontal || $0.box.minY * px.h < box.minY + 0.38 * box.height
+        }
+        if let hit, hit.score >= 0.735 { return hit }
         // 已打出的底牌会变灰。只在已成组的三张卡片中尝试较低对比度的数字。
         let left = Int(box.minX) + 1
         let right = Int(box.minX + width) - 1
         let top = box.minY <= 1 ? 0 : Int(box.minY) + 1
         let bottom = Int(box.minY + box.height * (horizontal ? 0.87 : 0.56))
         guard right > left, bottom > top, right <= px.width, bottom <= px.height else { return nil }
-        var best = row.first
+        var best = hit
         for threshold in [UInt8(88), 108, 128, 156, 198] {
             var glyphBox = CGRect.null
             var red = 0
@@ -849,7 +946,21 @@ enum TableReader {
                 let digit = slim ? 1 : Int(hit.0) ?? 99
                 if i == 0 && digit == 0 && group.count > 1 { confidence = 0 }
                 value = value * 10 + digit
-                confidence = min(confidence, hit.1)
+                var score = hit.1
+                if slim, group.count == 2, r.height <= 17, score >= 0.60, score < 0.72,
+                    group[1].width > r.width * 1.25
+                {
+                    // 小窗中“17”的十位仅有三四个像素宽。必须有近乎贯穿的竖笔画，
+                    // 右侧另有完整个位；不把孤立细线或倾斜的 7 放宽成余量。
+                    for x in Int(r.minX)..<Int(r.maxX) {
+                        let rows = Int(r.minY)..<Int(r.maxY)
+                        if rows.filter({ px.digits[$0 * px.width + x] == 1 }).count * 5 >= rows.count * 4 {
+                            score = 0.74
+                            break
+                        }
+                    }
+                }
+                confidence = min(confidence, score)
             }
             if confidence >= 0.72 && (0...20).contains(value) {
                 let box = group.reduce(CGRect.null) { $0.union($1) }
@@ -858,8 +969,27 @@ enum TableReader {
         }
         var best: CGFloat = 0
         var counts = [Seat: Int]()
-        for left in readings where left.box.midX < 0.25 {
-            for right in readings where right.box.midX > 0.75 {
+        // JJ 的金币积分在白色余牌数上方，缩放后“856 / 9595”中的个别金色数字
+        // 会分离成看似对称的“6 / 9”。两套读法共用颜色检查，优先选同排的白字。
+        // 仍保留只有金色数字的其他皮肤，避免硬编码某一套坐标。
+        let candidates = readings.map { hit -> CounterHit in
+            let rect = hit.box.applying(CGAffineTransform(scaleX: px.w, y: px.h)).integral.intersection(
+                px.bounds)
+            guard !rect.isEmpty else { return hit }
+            var white = 0
+            var gold = 0
+            for y in Int(rect.minY)..<Int(rect.maxY) {
+                for x in Int(rect.minX)..<Int(rect.maxX) {
+                    let c = px.digits[y * px.width + x]
+                    if c == 1 { white += 1 }
+                    if c == 2 { gold += 1 }
+                }
+            }
+            let isGold = gold >= 4 && gold * 4 > white
+            return CounterHit(value: hit.value, box: hit.box, score: hit.score - (isGold ? 0.36 : 0))
+        }
+        for left in candidates where left.box.midX < 0.25 {
+            for right in candidates where right.box.midX > 0.75 {
                 // 两侧必须成对有效。不能先挑中伪造的“0 和 1”再只丢掉 0，否则叫分时
                 // 另一侧的 1 会被当成余牌。无胜利文字时，零余量还须有同一席合法出牌。
                 if left.value == 0 || right.value == 0 {

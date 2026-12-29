@@ -155,9 +155,11 @@ final class Desk: ObservableObject {
     private var lastScene: Scene?
     private var lastTime: TimeInterval = 0
     private var pendingMove: SentMove?
+    private var submittedScene: Scene?
     private var pendingTime: TimeInterval = 0
     private var actionTime: TimeInterval = 0
-    private var blockedSince: TimeInterval?
+    private var lastSelectionTime: TimeInterval = 0
+    private var clockMove = false
     private var key: MoveRequest?
     private var action: ConfirmedAction?
     private var modelSerial = 0
@@ -171,6 +173,7 @@ final class Desk: ObservableObject {
     private var rulesFailure = ""
     private var retryAfter: TimeInterval = 0
     private var heldTurn: RoundState?
+    private var turnClock = TurnClock()
     private var cancelInFlight = false
     private var clearFrames = 0
     private var sourceGeneration: Int?
@@ -205,6 +208,13 @@ final class Desk: ObservableObject {
         }
     }
 
+    var secondsLeft: Int? {
+        guard live, !paused, round.phase == .play, let scene = lastScene, scene.facts.playing,
+            !scene.facts.managed, !scene.facts.settlement
+        else { return nil }
+        return scene.buttons.secondsLeft
+    }
+
     // 等其他玩家和等待模型是两件不同的事，面板直接显示当前在做什么。
     var decisionTitle: String {
         if paused { return "已定格" }
@@ -212,7 +222,7 @@ final class Desk: ObservableObject {
         if warming { return cards.isEmpty ? "正在准备识别" : "手牌预览 · \(cards.count) 张" }
         if round.phase == .end {
             if round.bids == [0, 0, 0] { return "本局流局" }
-            if let side = round.remaining.first(where: { $0.value == 0 })?.key {
+            if let side = round.finisher {
                 return side == .me ? "我已出完" : side.label + "已出完"
             }
             return "本局结束"
@@ -236,14 +246,18 @@ final class Desk: ObservableObject {
         modelSerial += 1
         key = nil
         action = nil
+        submittedScene = nil
         advice = ""
         rulesFailure = ""
         touched = false
-        blockedSince = nil
+        lastSelectionTime = 0
+        clockMove = false
         lastHold = ""
     }
 
     private func disarm(_ reason: String = "") {
+        turnClock = TurnClock()
+        submittedScene = nil
         if automatic { sampler?.event("stop", reason: reason.isEmpty ? "manual" : reason) }
         input.stop()
         automatic = false
@@ -337,6 +351,7 @@ final class Desk: ObservableObject {
     }
 
     func resetRound() {
+        turnClock = TurnClock()
         heldTurn = nil
         cancelInFlight = false
         clearFrames = 0
@@ -396,18 +411,14 @@ final class Desk: ObservableObject {
             sampler?.event("hold", reason: reason)
             lastHold = reason
         }
-        if obstruction && automatic && touched {
-            if let since = blockedSince, now - since > 3.5 {
-                lockAttempt("选牌未确认，等待下一手自动续接")
-                return
-            }
-            if blockedSince == nil { blockedSince = now }
-        }
+        // 选牌可以由后续画面纠正，只请求新帧。只有实际发过提交按钮才允许锁本手。
+        if obstruction && automatic && (touched || lastScene?.facts.playing == true) { refresh() }
         show(reason)
     }
 
     // 已发送但未确认的动作不能盲目重试。只锁住本次出手机会，继续观察原窗口和轮次。
     private func lockAttempt(_ reason: String) {
+        guard pendingMove != nil else { return }
         heldTurn = round
         pendingMove = nil
         invalidateAdvice()
@@ -519,6 +530,79 @@ final class Desk: ObservableObject {
         refresh()
     }
 
+    // 仅在本家操作明确、牌史暂时无法推进时使用。单独记录这次投递，不把一次
+    // 点击当成过牌证据；下一手仍由正常的余量与轮次校验来接续。
+    private func guardPass(_ scene: Scene, prior: Scene?, frame: CGImage) -> Bool {
+        guard live, automatic, !paused, pendingMove == nil, heldTurn == nil, !cancelInFlight, !touched,
+            input.ready, input.canUse(frame), let stamp = feed.captureTime(of: frame),
+            now - stamp < 0.95, turnClock.permitsPass(scene, prior: prior, state: round),
+            let box = scene.buttons.targets[.pass], (0.14...0.66).contains(box.midX),
+            box.midY < (scene.hand.map(\.box.minY).min() ?? 0)
+        else { return false }
+        let point = CGPoint(x: box.midX, y: box.midY)
+        switch input.click(point, frame: frame) {
+        case .wait(let reason): hold(reason)
+        case .stop(let reason): disarm(reason)
+        case .posted:
+            sampler?.clockPass(point, forced: scene.facts.forcedPass)
+            turnClock.markPassed()
+            invalidateAdvice()
+            previous = nil
+            receipt = "已点击不出，等待回读"
+            show(scene.facts.forcedPass ? "已确认要不起，继续跟踪牌局" : "跟牌目标未读清，倒计时保护已过牌")
+        }
+        refresh()
+        return true
+    }
+
+    // 只补发出牌或过牌。叫分、加倍和已读到局面变化的点击不在此路径内。
+    // 复核时仅使用当前窗口的新图和当前位置；识别到的旧图只参与比较。
+    private func retryUnreceived(_ move: SentMove, scene: Scene, prior: Scene?, frame: CGImage) -> Bool {
+        guard automatic, live, !paused, let original = submittedScene, move.before == round,
+            now - pendingTime >= 1.6, input.ready, input.canUse(frame),
+            let stamp = feed.captureTime(of: frame), stamp > pendingTime, now - stamp < 0.95,
+            TurnClock.stillWaiting(original, prior: prior, current: scene, move: move),
+            var review = action,
+            case .commit(let point, let checked) = review.step(frame, scene: scene, observer: observer),
+            checked.command == move.command, checked.cards == move.cards
+        else { return false }
+        switch input.click(point, frame: frame) {
+        case .wait(let reason): hold(reason)
+        case .stop(let reason): disarm(reason)
+        case .posted:
+            submittedScene = nil
+            pendingTime = now
+            previous = nil
+            sampler?.event("retry_submit", reason: "同一手牌与按钮保持不变，倒计时仍在走")
+            sampler?.click(point, move: move, token: modelSerial)
+            receipt = "已复核并补发一次"
+            show("客户端仍在等，已补发本手")
+        }
+        refresh()
+        return true
+    }
+
+    // 只有 Max 一直没有结果，或选牌长时间没有进展时才启用。每次轮到自己至多
+    // 切换一次，后续仍由同一套选牌、确认和窗口投递流程执行。
+    private func protectTurn(_ scene: Scene, prior: Scene?, frame: CGImage, capture: TimeInterval) -> Bool {
+        guard live, automatic, !clockMove, pendingMove == nil, input.ready, input.canUse(frame),
+            now - capture < 0.95,
+            action == nil || now - max(actionTime, lastSelectionTime) >= 2.5,
+            let reply = turnClock.lastChance(frame, scene: scene, prior: prior, state: round),
+            action?.reply.cards != reply.cards
+        else { return false }
+        modelSerial += 1
+        clockMove = true
+        rulesFailure = ""
+        advice = "倒计时保护 · " + reply.text
+        actionTime = now
+        action = ConfirmedAction(round, reply)
+        sampler?.event("clock_move", reason: reply.text)
+        show("按已核实的牌面执行，等待按键回读")
+        refresh()
+        return true
+    }
+
     private func consume(_ scene: Scene, frame: CGImage, capture: TimeInterval, recovered: BurstMove? = nil) {
         lastTime = now
         image = frame
@@ -561,12 +645,14 @@ final class Desk: ObservableObject {
         let prior = recovered == nil ? previous : nil
         let stable = !live || (prior.map { scene.matches($0) } ?? false)
         previous = scene
+        if live && automatic { turnClock.read(scene, captured: capture) }
         do {
             guard
                 try observer.ingest(
                     e, previous: prior?.facts, sent: pendingMove, live: live, recovered: recovered)
             else {
                 sample(scene, frame, capture, stable: stable)
+                if guardPass(scene, prior: prior, frame: frame) { return }
                 hold("等待同一手牌或余量确认", obstruction: true)
                 refresh()
                 return
@@ -578,6 +664,7 @@ final class Desk: ObservableObject {
                 refresh()
                 return
             }
+            if guardPass(scene, prior: prior, frame: frame) { return }
             if automatic && pendingMove != nil && stable && !e.managed {
                 stableFailures += 1
                 if stableFailures >= 2 { lockAttempt("动作回读冲突，正在重新对齐") }
@@ -614,6 +701,11 @@ final class Desk: ObservableObject {
         }
         if round.phase == .end {
             note = "本局结束"
+            // 结算动画下仍可能显示“取消托管”，该按钮已经不属于可操作的回合。
+            cancelInFlight = false
+            heldTurn = nil
+            show("本局结束，等待新一轮叫分")
+            return
         } else if let recovered {
             note = "已回查 " + recovered.seat.label + " " + Pack.display(recovered.cards)
         } else if e.dragging {
@@ -646,12 +738,19 @@ final class Desk: ObservableObject {
             heldTurn = nil
             receipt = "已恢复接管"
         }
-        if pendingMove != nil {
+        if let pendingMove {
+            if block == nil && retryUnreceived(pendingMove, scene: scene, prior: prior, frame: frame) { return }
             show("已提交，等待游戏确认")
             refresh()
             return
         }
+        if automatic && turnClock.alreadyPassed {
+            hold("已点击不出，等待新一轮操作")
+            refresh()
+            return
+        }
         if let reason = block {
+            if guardPass(scene, prior: prior, frame: frame) { return }
             if round.phase == .waiting && e.hand.count == 17 && !e.playing && e.bottom.isEmpty {
                 hold("已读到 17 张手牌，正在跟踪叫分")
             } else {
@@ -665,7 +764,11 @@ final class Desk: ObservableObject {
             show("等待同步完整记录")
             return
         }
+        let requested = key == request
         decide(request)
+        // 正常等待 Max。在倒计时已经紧迫而仍无结果时，先作废旧回包，再走与
+        // 模型动作相同的选牌、合法性及窗口检查。绝不让迟到的回包改掉已选牌。
+        if requested, action == nil, protectTurn(scene, prior: prior, frame: frame, capture: capture) { return }
         guard let command = action?.reply.command else {
             if !rulesFailure.isEmpty { show(rulesFailure) }
             return
@@ -729,9 +832,9 @@ final class Desk: ObservableObject {
         case .select(let point):
             lastHold = ""
             guard send(point) else { return }
-            blockedSince = nil
             previous = nil
             touched = true
+            lastSelectionTime = now
             receipt = "已发送选牌 · 等待抬起"
             show("正在核对选牌效果")
         case .commit(let point, let move):
@@ -739,36 +842,22 @@ final class Desk: ObservableObject {
             guard send(point, move: move) else { return }
             previous = nil
             pendingMove = move
+            submittedScene = scene
             receipt = "已提交 · 等待画面确认"
             pendingTime = now
             touched = false
             show("已提交，等待游戏确认")
         case .wait(let reason):
-            if let blockedSince, now - blockedSince > 3.5 {
-                // 没有投递过鼠标事件时，本手仍可安全重读。只有确实发过的选牌才需要防重。
-                if touched {
-                    lockAttempt(reason + "，等待下一手自动恢复")
-                } else {
-                    self.blockedSince = nil
-                    previous = nil
-                    if let reply = action?.reply { action = ConfirmedAction(round, reply) }
-                    hold(reason + "，重新定位后继续")
-                    refresh()
-                }
-                return
-            }
-            if blockedSince == nil { blockedSince = now }
-            show(reason)
+            // 牌面回读仍可能变化。已经发生的选牌留在 HandSelection 内限次，
+            // 不能把尚未发送的“出牌”当作未收到提交回执。
+            if protectTurn(scene, prior: prior, frame: frame, capture: capture) { return }
+            hold(reason)
             refresh()
         case .stop(let reason):
-            if touched {
-                lockAttempt(reason + "，等待下一手")
-            } else {
-                invalidateAdvice()
-                previous = nil
-                hold(reason + "，重新核对当前手牌")
-                refresh()
-            }
+            invalidateAdvice()
+            previous = nil
+            hold(reason + "，重新核对当前手牌")
+            refresh()
         }
     }
 

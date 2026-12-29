@@ -13,10 +13,12 @@ struct Evidence: Equatable {
     var offered = Set<Command>()
     var enabled = Set<Command>()
     var rowEnabled = false
+    var forcedPass = false
     var managed = false
     var dragging = false
     var coveredDouble = false
     var settlement = false
+    var finisher: Seat?
     var issue = ""
     var bidding: Bool {
         offered.contains {
@@ -44,10 +46,29 @@ struct Evidence: Equatable {
         doubles = buttons.doubles
         enabled = Set(buttons.targets.keys)
         rowEnabled = buttons.rowEnabled || !enabled.isEmpty
+        forcedPass = buttons.forcedPass
         managed = buttons.managed
         coveredDouble = buttons.coveredDouble
         offered = buttons.offered.union(enabled)
         settlement = buttons.settlement
+        // 末手的旋转动画有时遮住牌角。只有角标确实落在对应出牌区，
+        // 且该席余量归零或本家手牌消失时，才独立记录谁出完，不能据此补牌。
+        if settlement {
+            var sides = Set<Seat>()
+            for word in buttons.words where word.text == "胜利" && word.score >= 0.70 {
+                let x = word.box.midX
+                let y = word.box.midY
+                if (0.18...0.44).contains(y) {
+                    if (0.18...0.43).contains(x), remaining[.left] == 0 { sides.insert(.left) }
+                    if (0.57...0.84).contains(x), remaining[.right] == 0 { sides.insert(.right) }
+                } else if (0.44...0.70).contains(y), (0.39...0.68).contains(x), hand.isEmpty,
+                    (remaining[.left] ?? 0) > 0, (remaining[.right] ?? 0) > 0
+                {
+                    sides.insert(.me)
+                }
+            }
+            if sides.count == 1 { finisher = sides.first }
+        }
         for (s, row) in table.played where !row.isEmpty {
             if row.contains(where: { $0.rank == "?" || $0.score < 0.64 }) {
                 issue = s.label + "出牌未读清"
@@ -268,7 +289,18 @@ struct RoundObserver {
             candidate = self
             guard candidate.resumeFromTable(e, previous: previous) else { throw error }
         }
-        if live, sent == nil, let previous {
+        // 本家已经少牌，操作行又回到本家，说明中间至少跨过了一次本人出牌。
+        // 此时单独记下对家的新牌会重复扣减，下一帧就无法再按原余量续接。
+        // 先保留旧状态，等同一回合再次出现，整段一起恢复。
+        if live, sent == nil, before.phase == .play, e.playing, e.turn == .me,
+            !e.dragging, !e.managed, !e.settlement, !e.hand.isEmpty,
+            e.hand.count < before.hand.count, candidate.round.hand != e.hand,
+            Pack.removing(e.hand, from: before.hand) != nil
+        {
+            guard let previous else { return false }
+            candidate = self
+            guard candidate.resumeFromTable(e, previous: previous) else { return false }
+        } else if live, sent == nil, let previous {
             if candidate.round.phase == .waiting {
                 _ = candidate.resumeFromTable(e, previous: previous)
             } else if candidate.round == before, before.phase == .play, e.turn == .me, e.playing,
@@ -385,7 +417,7 @@ struct RoundObserver {
         else { return false }
         for f in [previous, e] {
             guard f.issue.isEmpty, !f.managed, !f.dragging, !f.settlement, f.turn == .me,
-                f.rowEnabled, f.offered.contains(.play), f.offered.contains(.pass),
+                f.rowEnabled, f.offered.contains(.play) || f.forcedPass, f.offered.contains(.pass),
                 !f.bidding, !f.doubling
             else { return false }
         }
@@ -619,6 +651,9 @@ struct RoundObserver {
                 actor == .me ? e.hand.isEmpty : e.remaining[actor] == 0
             {
                 try? round.play(move)
+            }
+            if round.phase == .play, let finisher = e.finisher, round.finishBadge == nil {
+                round.finishBadge = finisher
             }
             round.ended = true
             return

@@ -90,6 +90,9 @@ struct RoundState: Equatable {
     var doubles = [Int]()
     var plays = [[String]]()
     var ended = false
+    // 历史与结算图分开保存。胜利角标只能用于终局显示，不能当成确定点数重放。
+    var finishBadge: Seat?
+    var finisher: Seat? { remaining.first(where: { $0.value == 0 })?.key ?? (ended ? finishBadge : nil) }
     // 单按钮加倍在翻底之前显示，不等于引擎的三家依次加倍。未公开的结果不能写进 doubles。
     var blindOffer = false
     var missingBottom = false
@@ -382,6 +385,7 @@ struct RoundState: Equatable {
     }
     mutating func undo() {
         ended = false
+        finishBadge = nil
         if !plays.isEmpty {
             plays.removeLast()
             if !possibleHistories.isEmpty {

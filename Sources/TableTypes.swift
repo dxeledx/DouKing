@@ -25,6 +25,11 @@ struct Buttons {
     var targets: [Command: CGRect] = [:]
     var offered: Set<Command> = []
     var rowEnabled = false
+    // 闹钟的颜色随倒计时变化，只用于限时处理，不进入两帧牌面一致性判断。
+    var clockVisible = false
+    var clockUrgent = false
+    var secondsLeft: Int?
+    var forcedPass = false
     var bids: [Seat: Int] = [:]
     var doubles: [Seat: Int] = [:]
     var passes: Set<Seat> = []

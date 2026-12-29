@@ -46,6 +46,11 @@ struct PlayPanel: View {
                 Image(systemName: "suit.spade.fill").foregroundStyle(Felt.gold)
                 Text("HyperDou-Max").font(.system(size: 13, weight: .bold, design: .rounded))
                 Spacer()
+                if let seconds = desk.secondsLeft {
+                    Label("\(seconds) 秒", systemImage: "timer")
+                        .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                        .foregroundStyle(seconds <= 5 ? Felt.gold : Color.white.opacity(0.82))
+                }
                 Text(desk.round.stage).font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Felt.gold).padding(.horizontal, 9).padding(.vertical, 4)
                     .background(.white.opacity(0.11), in: Capsule())
@@ -128,7 +133,8 @@ struct PlayPanel: View {
         let unmatched = desk.unmatchedCounts
         let next = unmatched.isEmpty ? desk.round.next : nil
         let last = desk.round.last
-        let remaining = desk.round.remaining
+        var remaining = desk.round.remaining
+        if let seat = desk.round.finishBadge { remaining[seat] = 0 }
         return VStack(spacing: compact ? 3 : 5) {
             HStack(spacing: 6) {
                 Text("底牌").font(.system(size: 13, weight: .semibold))

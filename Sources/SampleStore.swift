@@ -46,6 +46,8 @@ struct SampleScene: Encodable {
     let targets: [String: [CGFloat]]
     let offered: [String]
     let rowEnabled, settlement, managed, coveredDouble, dragging, previewOnly: Bool
+    let clockVisible, clockUrgent, forcedPass: Bool
+    let secondsLeft: Int?
     let cancelManaged: [CGFloat]?
     let issue: String
     let regions: [String: [CGFloat]]
@@ -67,6 +69,10 @@ struct SampleScene: Encodable {
         targets = Dictionary(
             uniqueKeysWithValues: scene.buttons.targets.map { ($0.key.sampleName, $0.value.sampleBox) })
         rowEnabled = e.rowEnabled
+        clockVisible = scene.buttons.clockVisible
+        clockUrgent = scene.buttons.clockUrgent
+        forcedPass = e.forcedPass
+        secondsLeft = scene.buttons.secondsLeft
         settlement = e.settlement
         managed = e.managed
         cancelManaged = scene.buttons.cancelManaged?.sampleBox
@@ -97,6 +103,7 @@ struct SampleRound: Encodable {
     let remaining: [String: Int]
     let ended: Bool
     let outcome: String
+    let finishBadge: String?
 
     init(_ state: RoundState) {
         mode = state.mode
@@ -124,10 +131,11 @@ struct SampleRound: Encodable {
         plays = state.plays
         remaining = Dictionary(uniqueKeysWithValues: state.remaining.map { ($0.key.sampleName, $0.value) })
         ended = state.phase == .end
-        // 仅当公开动作足以判定时记录胜方。结算页出现本身不能说明谁赢了。
+        finishBadge = state.finishBadge?.sampleName
+        // 公开动作或有余牌佐证的胜利角标才能判定胜方，单独看到结算页不能推断。
         if state.bids == [0, 0, 0] {
             outcome = "draw"
-        } else if let lord = state.landlord, let winner = state.remaining.first(where: { $0.value == 0 })?.key {
+        } else if let lord = state.landlord, let winner = state.finisher {
             outcome = lord == winner ? "landlord" : "farmers"
         } else {
             outcome = "unknown"

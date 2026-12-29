@@ -18,88 +18,107 @@ struct HandSelection {
         let unit: CGFloat
     }
 
+    // 同一组选牌下点击同一张牌是一次尝试。未投递时由 Desk 回滚，确实投递后
+    // 必须经过等待和重新读图才能重试。此计数只用于选牌，绝不用于重复提交出牌。
+    private struct Attempt: Hashable {
+        let raised: Set<Int>
+        let index: Int
+    }
+
     private var original: Row?
-    private var goal: [String: Int] = [:]
     private var baseline: CGFloat = 0
     private var lift: CGFloat?
-    private var raised = Set<Int>()
-    private var pending: Int?
-    private var touched = Set<Int>()
-    private var waitCount = 0
-    private var failure: String?
-
-    private mutating func reject(_ reason: String) -> SelectionStep {
-        failure = reason
-        return .stop(reason)
-    }
-
-    private mutating func wait(_ reason: String) -> SelectionStep {
-        waitCount += 1
-        if waitCount >= 8 { return reject(reason + "，已停止自动选牌") }
-        return .wait(reason)
-    }
+    private var attempts = [Attempt: Int]()
+    private var lastTap: TimeInterval?
+    private var taps = 0
+    private var unchangedFrames = 0
+    private var lastRaised: Set<Int>?
 
     private static func counts(_ ranks: [String]) -> [String: Int] {
         ranks.reduce(into: [:]) { $0[$1, default: 0] += 1 }
     }
 
-    mutating func step(image: CGImage, hand: [RankHit], wanted: [String], playEnabled: Bool) -> SelectionStep {
-        if let failure { return .stop(failure) }
-        let wantedCount = Self.counts(wanted)
+    // 临近倒计时且模型尚未返回时，只接纳能清楚分出两排的客户端预选。
+    // 这里仅提供候选点数，正式提交仍要重新检查牌型、轮次、抬起位置和按钮。
+    static func preselected(_ image: CGImage, hand: [RankHit]) -> [String] {
+        guard let row = measure(image, hand), let base = row.tops.max() else { return [] }
+        let raised = row.tops.indices.filter { base - row.tops[$0] >= row.unit * 0.32 }
+        guard let first = raised.first, base - row.tops[first] <= row.unit * 1.35,
+            row.tops.allSatisfy({
+                abs($0 - base) <= row.unit * 0.15 || abs($0 - row.tops[first]) <= row.unit * 0.20
+            })
+        else { return [] }
+        return Pack.ordered(raised.map { row.ranks[$0] })
+    }
+
+    mutating func step(
+        image: CGImage, hand: [RankHit], wanted: [String], playEnabled: Bool,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> SelectionStep {
+        let goal = Self.counts(wanted)
         let held = Self.counts(hand.map(\.rank))
         guard !wanted.isEmpty, !hand.isEmpty, hand.count <= 20,
-            wantedCount.allSatisfy({ held[$0.key, default: 0] >= $0.value }),
+            goal.allSatisfy({ held[$0.key, default: 0] >= $0.value }),
             held.allSatisfy({ $0.value <= ($0.key.hasSuffix("王") ? 1 : 4) })
-        else {
-            return reject("目标牌与当前手牌不符")
-        }
-        guard let row = Self.measure(image, hand) else { return wait("未能确认手牌顶边或点数") }
+        else { return .stop("目标牌与当前手牌不符") }
+        guard let row = Self.measure(image, hand) else { return .wait("正在重新定位手牌顶边") }
         let eps = max(2, row.unit * 0.15)
-        let minLift = row.unit * 0.32
-        let maxLift = row.unit * 1.35
         if let original {
-            guard original.size == row.size, original.ranks == row.ranks, goal == wantedCount,
-                zip(row.centers, original.centers).allSatisfy({ abs($0 - $1) <= eps })
-            else {
-                return reject("选牌期间手牌或窗口位置发生变化")
+            guard original.ranks == row.ranks else { return .stop("选牌期间手牌已经变化") }
+            if original.size != row.size
+                || !zip(row.centers, original.centers).allSatisfy({ abs($0 - $1) <= eps })
+            {
+                // 同一手牌因窗口缩放或移动需要重新定标。不能让旧坐标参与新画面的计算。
+                self.original = nil
+                lift = nil
+                lastRaised = nil
+                return .wait("选牌位置变化，正在重新定位")
             }
-        } else {
-            // 从牌顶确定上下两行，不能按多数牌推定谁在下方，可能已选中绝大多数牌。
+        }
+        if original == nil {
             baseline = row.tops.max()!
-            let span = baseline - row.tops.min()!
-            if span > eps {
-                guard (minLift...maxLift).contains(span) else { return wait("手牌抬起高度不明确") }
-                lift = span
-                raised = Set(row.tops.indices.filter { baseline - row.tops[$0] > span / 2 })
-            }
-            self.original = row
-            goal = wantedCount
+            original = row
+        } else if lastTap != nil, lift == nil, let low = row.tops.max(),
+            (row.unit * 0.32...row.unit * 1.35).contains(low - baseline),
+            row.tops.allSatisfy({ abs($0 - low) <= eps || abs($0 - baseline) <= eps })
+        {
+            // 接入时若整手已被选中，首次只能看见一条高位基线。点击后出现下排，
+            // 这时可从实际落差重建原位，不能把一次落牌误报成整手无法操作。
+            lift = low - baseline
+            baseline = low
+            lastRaised = nil
         }
 
-        // 即使发出了鼠标事件也不算选中。先核对其余牌保持不动，再核对这一张实际升降。
-        for i in row.tops.indices where i != pending {
-            let expected = baseline - (raised.contains(i) ? lift ?? 0 : 0)
-            if abs(row.tops[i] - expected) > eps { return wait("有非目标牌移动或手牌仍在动画中") }
-        }
-        if let i = pending {
+        // JJ 可能预选一对牌，或点击一个王时一起抬起两个王。每次按当前图像重建
+        // 整组抬牌，不假定一次点击只能改变一张。牌数与点数必须逐一符合才提交。
+        var raised = Set<Int>()
+        var heights = [CGFloat]()
+        for i in row.tops.indices {
             let dy = baseline - row.tops[i]
-            if raised.contains(i) {
-                guard abs(dy) <= eps else { return wait("等待多选的牌落下") }
-                raised.remove(i)
-            } else {
-                // 首帧全部等高（含只剩一张）时，必须亲眼看到牌面上移才能认定已选中。
-                if dy < -eps { return reject("手牌意外落下，请确认是否已全选") }
-                guard (minLift...maxLift).contains(dy), abs(dy - (lift ?? dy)) <= eps else {
-                    return wait("等待目标牌抬起")
-                }
-                if lift == nil { lift = dy }
-                raised.insert(i)
+            if abs(dy) <= eps { continue }
+            guard (row.unit * 0.32...row.unit * 1.35).contains(dy) else {
+                return .wait("正在等手牌停止移动")
             }
-            pending = nil
-            waitCount = 0
+            heights.append(dy)
+            raised.insert(i)
+        }
+        if let low = heights.min(), let high = heights.max() {
+            // 特效偶尔覆盖王的白边，允许少数像素的偏移，但不能把第三排动画当作选牌。
+            let tolerance = max(3, row.unit * 0.24)
+            guard high - low <= tolerance else { return .wait("正在复核抬牌高度") }
+            let median = heights.sorted()[heights.count / 2]
+            if let lift, abs(median - lift) > tolerance { return .wait("正在等抬牌动画结束") }
+            lift = median
+        }
+        if Self.counts(raised.map { row.ranks[$0] }) == goal {
+            return playEnabled ? .ready : .wait("选牌已核对，等待出牌按钮可用")
         }
 
-        // 同点数优先保留已抬起的牌。先取消多余牌，再按缺口逐张选牌。
+        if raised == lastRaised, let lastTap {
+            unchangedFrames += 1
+            guard unchangedFrames >= 2, now - lastTap >= 0.85 else { return .wait("等待选牌回读") }
+        }
+        // 同点数优先保留已抬起的牌。先取消多余牌，再按缺口逐张选择。
         var need = goal
         var next: Int?
         for i in raised.sorted() {
@@ -113,19 +132,21 @@ struct HandSelection {
         if next == nil {
             next = row.ranks.indices.first { !raised.contains($0) && need[row.ranks[$0], default: 0] > 0 }
         }
-        guard let i = next else {
-            guard Self.counts(raised.map { row.ranks[$0] }) == goal, lift != nil else {
-                return reject("抬起的牌与建议牌型不一致")
-            }
-            return playEnabled ? .ready : wait("等待出牌按钮可用")
+        guard let i = next else { return .wait("正在复核已选牌") }
+        let attempt = Attempt(raised: raised, index: i)
+        // 两次都未生效时，保留读图能力。迟到的联动选择仍可直接进入提交步骤。
+        guard attempts[attempt, default: 0] < 2, taps < 2 * hand.count + 4 else {
+            return .wait("未收到选牌变化，正在核对本手")
         }
-        guard touched.insert(i).inserted else { return reject("牌面变化异常，已拒绝重复点击") }
-        pending = i
-        waitCount = 0
+        attempts[attempt, default: 0] += 1
+        taps += 1
+        lastTap = now
+        unchangedFrames = 0
+        lastRaised = raised
         return .click(
             CGPoint(
                 x: row.centers[i] / row.size.width,
-                y: (hand[i].box.minY + row.unit * 0.50 / row.size.height)))
+                y: hand[i].box.minY + row.unit * 0.50 / row.size.height))
     }
 
     private static func measure(_ image: CGImage, _ hand: [RankHit]) -> Row? {
@@ -169,7 +190,7 @@ struct HandSelection {
             return hi - lo < 65 ? Int(lo) : 0
         }
         var tops = [CGFloat]()
-        for box in boxes {
+        for (slot, box) in boxes.enumerated() {
             let start = max(0, Int(box.midX - unit * 0.27))
             let end = min(w, Int(box.midX + unit * 0.27) + 1)
             let glyph = Int(box.minY.rounded())
@@ -192,6 +213,15 @@ struct HandSelection {
                 previous = level
             }
             // 拒绝空白占位或没有牌角文字的旧检测框，避免误把按钮作为手牌。
+            let joker = hand[slot].rank.hasSuffix("王")
+            // 王炸联动时顶部火焰会遮住整条白边。只对已读清 JOK 的王，在可核实
+            // 同行普通牌的前提下用牌角和字高定位，普通牌仍须量到真实纸边。
+            if joker, box.height > unit * 1.1, hand[slot].score >= 0.72,
+                hand.contains(where: { !$0.rank.hasSuffix("王") }),
+                top == nil || CGFloat(glyph - (top ?? glyph)) < 0.18 * unit
+            {
+                top = glyph - Int((0.30 * unit).rounded())
+            }
             guard let top else { return nil }
             var dark = 0
             let inkRange = glyph..<min(y1, glyph + Int(unit * 0.52))
