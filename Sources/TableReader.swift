@@ -255,10 +255,7 @@ enum TableReader {
             result.played.merge(rows) { exact, _ in exact }
         }
         result.turn = turn(px, buttons: buttons)
-        for (side, n) in countPair(px, buttons: buttons) {
-            // 对手余量为零还需同一席有合法出牌，记牌器会再核对该手是否正好清空。
-            if n > 0 || result.played[side]?.isEmpty == false { result.remaining[side] = n }
-        }
+        for (side, n) in countPair(px, buttons: buttons, played: result.played) { result.remaining[side] = n }
         result.landlord = identifyLandlord(result, words: buttons.words)
         return result
     }
@@ -705,7 +702,9 @@ enum TableReader {
         let score: Float
     }
 
-    private static func countPair(_ px: TablePixels, buttons: Buttons) -> [Seat: Int] {
+    private static func countPair(_ px: TablePixels, buttons: Buttons, played: [Seat: [RankHit]] = [:])
+        -> [Seat: Int]
+    {
         var readings = [CounterHit]()
         for word in buttons.words where word.score >= 0.55 {
             let rect = word.box
@@ -754,6 +753,17 @@ enum TableReader {
         var counts = [Seat: Int]()
         for left in readings where left.box.midX < 0.25 {
             for right in readings where right.box.midX > 0.75 {
+                // 两侧必须成对有效。不能先挑中伪造的“0 和 1”再只丢掉 0，否则叫分时
+                // 另一侧的 1 会被当成余牌。无胜利文字时，零余量还须有同一席合法出牌。
+                if left.value == 0 || right.value == 0 {
+                    guard left.value != right.value else { continue }
+                    let finalSeat: Seat = left.value == 0 ? .left : .right
+                    guard
+                        buttons.settlement
+                            || (buttons.offered.isEmpty && buttons.bids.isEmpty
+                                && played[finalSeat]?.isEmpty == false)
+                    else { continue }
+                }
                 let horizontal = abs(left.box.midX + right.box.midX - 1)
                 let vertical = abs(left.box.midY - right.box.midY)
                 let scale = left.box.height / right.box.height
