@@ -152,6 +152,7 @@ final class Desk: ObservableObject {
     private var skipped = [(image: CGImage, stamp: TimeInterval, revision: Int)]()
     private var observer = RoundObserver()
     private var previous: Scene?
+    private var previousCapture: TimeInterval = 0
     private var lastScene: Scene?
     private var lastTime: TimeInterval = 0
     private var pendingMove: SentMove?
@@ -557,10 +558,13 @@ final class Desk: ObservableObject {
 
     // 只补发出牌或过牌。叫分、加倍和已读到局面变化的点击不在此路径内。
     // 复核时仅使用当前窗口的新图和当前位置；识别到的旧图只参与比较。
-    private func retryUnreceived(_ move: SentMove, scene: Scene, prior: Scene?, frame: CGImage) -> Bool {
+    private func retryUnreceived(
+        _ move: SentMove, scene: Scene, prior: Scene?, priorCapture: TimeInterval, frame: CGImage
+    ) -> Bool {
         guard automatic, live, !paused, let original = submittedScene, move.before == round,
             now - pendingTime >= 1.6, input.ready, input.canUse(frame),
-            let stamp = feed.captureTime(of: frame), stamp > pendingTime, now - stamp < 0.95,
+            let stamp = feed.captureTime(of: frame), priorCapture > pendingTime, stamp > priorCapture,
+            now - stamp < 0.95,
             TurnClock.stillWaiting(original, prior: prior, current: scene, move: move),
             var review = action,
             case .commit(let point, let checked) = review.step(frame, scene: scene, observer: observer),
@@ -643,6 +647,8 @@ final class Desk: ObservableObject {
         note = Self.hint(scene.hand, manual: regions["hand"] != nil)
         if paused { return }
         let prior = recovered == nil ? previous : nil
+        let priorCapture = previousCapture
+        previousCapture = capture
         let stable = !live || (prior.map { scene.matches($0) } ?? false)
         previous = scene
         if live && automatic { turnClock.read(scene, captured: capture) }
@@ -739,7 +745,12 @@ final class Desk: ObservableObject {
             receipt = "已恢复接管"
         }
         if let pendingMove {
-            if block == nil && retryUnreceived(pendingMove, scene: scene, prior: prior, frame: frame) { return }
+            if block == nil
+                && retryUnreceived(
+                    pendingMove, scene: scene, prior: prior, priorCapture: priorCapture, frame: frame)
+            {
+                return
+            }
             show("已提交，等待游戏确认")
             refresh()
             return
@@ -905,6 +916,18 @@ final class Desk: ObservableObject {
                 self.startSampling()
             }
             self.detail = sharing ? "等待首帧" : "从叫分前连接，自动识别并记牌"
+        }
+        feed.onFrameGap = { [weak self] in
+            guard let self, self.live, !self.paused else { return }
+            // 作废队列中还在识别的旧图，保留当前牌局及已提交动作的防重信息。
+            self.epoch += 1
+            self.previous = nil
+            self.previousCapture = 0
+            self.skipped.removeAll()
+            self.mostRecent = nil
+            self.pending = false
+            self.sampler?.event("frame_gap")
+            self.show("共享画面短暂中断，等待原窗口的新帧")
         }
         feed.onFrame = { [weak self] frame in
             guard let self else { return }

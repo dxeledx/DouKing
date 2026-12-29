@@ -6,6 +6,7 @@ import ScreenCaptureKit
 final class WindowFeed: NSObject, SCContentSharingPickerObserver, SCStreamDelegate, SCStreamOutput {
     var onFrame: ((CGImage) -> Void)?
     var onState: ((String, Bool) -> Void)?
+    var onFrameGap: (() -> Void)?
 
     private let picker = SCContentSharingPicker.shared
     private let context = CIContext(options: [.cacheIntermediates: false])
@@ -14,6 +15,8 @@ final class WindowFeed: NSObject, SCContentSharingPickerObserver, SCStreamDelega
     private var stream: SCStream?
     private var sourceName = ""
     private var paused = false
+    private var awaitingFirstFrame = false
+    private var blankSince: TimeInterval?
     private var resizing = false
     private var retries = 0
     private(set) var generation = 0
@@ -30,7 +33,7 @@ final class WindowFeed: NSObject, SCContentSharingPickerObserver, SCStreamDelega
 
     /// 窗口共用标题，甚至同一进程有多个模拟器实例。只允许系统选择器交付的原窗口。
     var target: Target? {
-        guard #available(macOS 15.2, *), stream != nil, !choosing, !paused,
+        guard #available(macOS 15.2, *), stream != nil, !choosing, !paused, !awaitingFirstFrame,
             let filter, filter.includedWindows.count == 1, let window = filter.includedWindows.first,
             window.windowID != 0, let pid = window.owningApplication?.processID,
             pid > 0, pid != getpid()
@@ -108,6 +111,8 @@ final class WindowFeed: NSObject, SCContentSharingPickerObserver, SCStreamDelega
         activeConfiguration = nil
         recent.removeAll()
         lastCapture = 0
+        blankSince = nil
+        awaitingFirstFrame = false
         let previous = stream
         stream = nil
         previous?.stopCapture(completionHandler: nil)
@@ -197,11 +202,19 @@ final class WindowFeed: NSObject, SCContentSharingPickerObserver, SCStreamDelega
         }
         stream = current
         activeConfiguration = cfg
+        // SCStream 的启动回调可能早于第一张有效截图。此时还不能绑定自动点击，
+        // 否则启动时的空帧会让刚开启的开关立即掉回关闭状态。
+        awaitingFirstFrame = true
+        onState?("正在连接所选窗口", false)
         current.startCapture { [weak self] error in
             guard let error else { return }
             DispatchQueue.main.async { self?.failed(current, error as NSError) }
         }
-        onState?(sourceName, true)
+        // 静止窗口有时只送达 idle。只向原共享流请求一次新画面，不复用旧像素。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self, weak current] in
+            guard let self, let current, self.stream === current, self.awaitingFirstFrame else { return }
+            self.refresh()
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -228,7 +241,7 @@ final class WindowFeed: NSObject, SCContentSharingPickerObserver, SCStreamDelega
             guard let self, self.generation == token else { return }
             self.start(filter)
         }
-        onState?("正在恢复原窗口共享", true)
+        onState?("正在恢复原窗口共享", false)
     }
 
     // 只读取原流的窗口几何信息，避免为跟随投屏缩放而枚举桌面窗口。
@@ -269,11 +282,18 @@ final class WindowFeed: NSObject, SCContentSharingPickerObserver, SCStreamDelega
         case .stopped:
             finish("共享已结束，请重新选择窗口")
         case .blank, .suspended:
-            if !paused {
-                paused = true
-                recent.removeAll()
-                generation += 1
-                onState?("等待原窗口恢复画面", true)
+            // 空帧到达就撤销所有旧坐标。只有同一条流很快恢复才保留本局，
+            // 关闭或最小化窗口仍由输入器单独检测，持续失去画面时照常停用。
+            guard !paused, !awaitingFirstFrame, blankSince == nil else { return }
+            recent.removeAll()
+            let gap = ProcessInfo.processInfo.systemUptime
+            blankSince = gap
+            onFrameGap?()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak stream] in
+                guard let self, let stream, self.stream === stream, self.blankSince == gap else { return }
+                self.paused = true
+                self.generation += 1
+                self.onState?("等待原窗口恢复画面", true)
             }
         case .complete, .started:
             guard let pixels = sampleBuffer.imageBuffer else { return }
@@ -298,7 +318,9 @@ final class WindowFeed: NSObject, SCContentSharingPickerObserver, SCStreamDelega
                 }
             }
             retries = 0
-            if paused {
+            blankSince = nil
+            if paused || awaitingFirstFrame {
+                awaitingFirstFrame = false
                 paused = false
                 onState?(sourceName, true)
             }

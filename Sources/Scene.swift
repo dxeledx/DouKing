@@ -254,10 +254,14 @@ struct TurnClock {
             current.permits(move.command, after: prior),
             original.buttons.clockVisible, prior.buttons.clockVisible, current.buttons.clockVisible
         else { return false }
-        if let first = original.buttons.secondsLeft, let a = prior.buttons.secondsLeft,
-            let b = current.buttons.secondsLeft, first - a >= 2, a >= b, a - b <= 1
-        {
-            return true
+        if let a = prior.buttons.secondsLeft, let b = current.buttons.secondsLeft {
+            // 截图变慢时不必每秒都有一帧。即使发送瞬间的秒数没读清，也可用
+            // 发送之后两张新图中明确下降的数字证明客户端仍在等待。
+            guard a >= b, a - b <= 3 else { return false }
+            if let first = original.buttons.secondsLeft {
+                return first - a >= 2
+            }
+            if a - b >= 2 { return true }
         }
         return !original.buttons.clockUrgent && prior.buttons.clockUrgent && current.buttons.clockUrgent
     }

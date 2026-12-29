@@ -245,10 +245,61 @@ enum ButtonReader {
                     let v = Int(y * CGFloat(height) - CGFloat(top) + radius * CGFloat(row) / 8)
                     guard u >= 0, u < width, v >= 0, v < rows else { continue }
                     let k = (v * width + u) * 4
-                    if p[k] > 165 && p[k + 1] < 103 && p[k + 2] < 96 { red += 1 }
+                    let r = Int(p[k])
+                    let g = Int(p[k + 1])
+                    let b = Int(p[k + 2])
+                    // 二次投屏会把红色抬亮成橙红。用通道差分开红灯和正常的金色表盘。
+                    if r > 165 && r - g > 91 && g < 136 && b < 111 { red += 1 }
                 }
             }
             return red > 25
+        }
+
+        // Vision 容易把孤立的 7、2 与表盘边缘合并。只在已验证的闹钟中心读白字，
+        // 按列切分一至两位数字，校验完整字高与居中位置，避免把 15 的个位单独当作 5。
+        func clockNumber(x: CGFloat, y: CGFloat, radius: CGFloat) -> Int? {
+            guard let p = canvas.data?.assumingMemoryBound(to: UInt8.self), radius >= 10 else { return nil }
+            let u = Int(CGFloat(width) * x)
+            let v = Int(CGFloat(height) * y) - top
+            let dx = Int(radius * 0.70)
+            let dy = Int(radius * 0.56)
+            guard u - dx > 0, u + dx < width, v - dy > 0, v + dy < rows else { return nil }
+            for threshold: UInt8 in [155, 135, 167] {
+                func white(_ col: Int, _ row: Int) -> Bool {
+                    let k = (row * width + col) * 4
+                    return p[k] > 202 && p[k + 1] > 186 && p[k + 2] > threshold
+                }
+                var rect = CGRect.null
+                var parts = [CGRect]()
+                for col in (u - dx)...(u + dx) {
+                    var line = CGRect.null
+                    for row in (v - dy)...(v + dy) where white(col, row) {
+                        line = line.union(CGRect(x: col, y: row, width: 1, height: 1))
+                    }
+                    if !line.isNull {
+                        rect = rect.union(line)
+                    } else if !rect.isNull {
+                        parts.append(rect)
+                        rect = .null
+                    }
+                }
+                if !rect.isNull { parts.append(rect) }
+                parts.removeAll { $0.height < radius * 0.33 }
+                guard (1...2).contains(parts.count),
+                    abs(parts.reduce(CGRect.null) { $0.union($1) }.midX - CGFloat(u)) < radius * 0.21,
+                    parts.allSatisfy({
+                        (0.58...0.97).contains($0.height / radius)
+                            && (0.16...0.68).contains($0.width / radius)
+                            && abs($0.midY - CGFloat(v)) < radius * 0.21
+                    })
+                else { continue }
+                let hits = parts.map { Glyph($0, pixel: white).match(learned: Glyph.numerals) }
+                guard hits.allSatisfy({ $0.1 >= 0.74 }), let number = Int(hits.map(\.0).joined()),
+                    (1...30).contains(number), String(number).count == parts.count
+                else { continue }
+                return number
+            }
+            return nil
         }
 
         func reversedWords() -> [Word] {
@@ -347,11 +398,7 @@ enum ButtonReader {
             let hint = row.first(where: { $0.isHint })
             let cx = output.forcedPass ? pass.x - 0.14 : (pass.x + (hint?.x ?? pass.x + 0.266)) / 2
             let radius = CGFloat(strip.width) * 0.027
-            if (0.32...0.49).contains(cx), output.rowEnabled, (0.47...0.73).contains(pass.y),
-                strip.clock(x: cx, y: pass.y, radius: radius)
-            {
-                output.clockVisible = true
-                output.clockUrgent = strip.redClock(x: cx, y: pass.y, radius: radius)
+            if (0.32...0.49).contains(cx), output.rowEnabled, (0.47...0.73).contains(pass.y) {
                 // 仅取闹钟中心的一至两位数字。闹钟外圈有时会被 Vision 读成括号。
                 let seconds = output.words.compactMap { word -> Int? in
                     guard abs(word.box.midX - cx) < 0.019, abs(word.box.midY - pass.y) < 0.027,
@@ -363,7 +410,24 @@ enum ButtonReader {
                     else { return nil }
                     return value
                 }
-                if seconds.count == 1 { output.secondsLeft = seconds[0] }
+                // 缩放、裁切会让两个按钮的文字中点略有偏移。搜索范围不到半个
+                // 闹钟半径，只校正表盘中心，实际点击仍使用原始识别出的按钮。
+                for offset in [
+                    CGPoint.zero, CGPoint(x: -0.22, y: 0), CGPoint(x: 0.22, y: 0),
+                    CGPoint(x: 0, y: 0.18), CGPoint(x: 0, y: -0.18),
+                ] {
+                    let x = cx + offset.x * radius / CGFloat(strip.width)
+                    let y = pass.y + offset.y * radius / CGFloat(strip.height)
+                    guard strip.clock(x: x, y: y, radius: radius) else { continue }
+                    output.clockVisible = true
+                    output.clockUrgent = output.clockUrgent || strip.redClock(x: x, y: y, radius: radius)
+                    if let value = seconds.count == 1
+                        ? seconds[0] : strip.clockNumber(x: x, y: y, radius: radius)
+                    {
+                        output.secondsLeft = value
+                        break
+                    }
+                }
             }
         }
         return Set(best)
