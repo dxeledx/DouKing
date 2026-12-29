@@ -29,6 +29,8 @@ struct Buttons {
     var doubles: [Seat: Int] = [:]
     var passes: Set<Seat> = []
     var settlement = false
+    // 仅用于解除客户端托管，不参加叫分或出牌按钮的判定。
+    var cancelManaged: CGRect?
     var words: [Word] = []
 
     // 托管只是客户端接管了输入，公开动作仍然有效。与充值弹窗、特殊玩法分别处理。

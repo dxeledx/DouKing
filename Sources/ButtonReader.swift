@@ -109,7 +109,7 @@ enum ButtonReader {
         return scoreLabels >= 3
     }
 
-    private static func hasBlockingPrompt(_ words: [Word]) -> Bool {
+    private static func hasBlockingPrompt(_ words: [Word], checkingManaged: Bool = false) -> Bool {
         // 遮罩上可能还看得到原牌桌按钮。中部出现消费、广告或托管提示时整组操作无效。
         // 角落常驻的商城入口和领金币标记不用于判断这一手。
         let terms = [
@@ -117,12 +117,45 @@ enum ButtonReader {
             "加倍领奖", "领取奖励", "下载", "取消托管", "托管中", "超级加倍", "加倍卡",
         ]
         return words.contains { word in
-            guard (0.12...0.88).contains(word.box.midX), (0.20...0.79).contains(word.box.midY) else {
+            guard (0.12...0.88).contains(word.box.midX),
+                (0.20...(checkingManaged ? 0.96 : 0.79)).contains(word.box.midY)
+            else {
                 return false
             }
             let value = clean(word.text)
+            if checkingManaged && ["取消托管", "托管中"].contains(value) { return false }
             return terms.contains(where: value.contains)
         }
+    }
+
+    // 托管按钮位于手牌区。文字必须完整、蓝色背景必须存在，不能把气泡或弹窗当成解除按钮。
+    private static func managedButton(_ frame: CGImage, words: [Word]) -> CGRect? {
+        guard !hasBlockingPrompt(words, checkingManaged: true) else { return nil }
+        let labels = words.filter {
+            clean($0.text) == "取消托管" && $0.score >= 0.5 && (0.40...0.60).contains($0.box.midX)
+                && (0.75...0.94).contains($0.box.midY) && (0.058...0.20).contains($0.box.width)
+                && (0.022...0.09).contains($0.box.height)
+        }
+        guard labels.count == 1, let box = labels.first?.box else { return nil }
+        let roi = box.insetBy(dx: -0.012, dy: -0.011).applying(
+            CGAffineTransform(scaleX: CGFloat(frame.width), y: CGFloat(frame.height))
+        ).integral
+        guard let crop = frame.cropping(to: roi),
+            let ctx = CGContext(
+                data: nil, width: 40, height: 16, bitsPerComponent: 8, bytesPerRow: 160,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+            let p = ctx.data?.assumingMemoryBound(to: UInt8.self)
+        else { return nil }
+        defer { withExtendedLifetime(ctx) {} }
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: 40, height: 16))
+        var blue = 0
+        for i in 0..<640 {
+            let r = Int(p[4 * i])
+            let g = Int(p[4 * i + 1])
+            let b = Int(p[4 * i + 2])
+            if b > 146 && b > r + 40 && b > g + 18 { blue += 1 }
+        }
+        return blue > 225 ? box : nil
     }
 
     // 使用文字周围的饱和度而非某个固定颜色。灰色操作只能作为阶段线索，不能成为点击目标。
@@ -334,6 +367,9 @@ enum ButtonReader {
         }
         result.words = words(image)
         result.settlement = settlement(result.words)
+        if result.managed && !result.settlement {
+            result.cancelManaged = managedButton(image, words: result.words)
+        }
         guard !result.settlement, !hasBlockingPrompt(result.words), let strip = Strip(image) else {
             return result
         }
@@ -362,10 +398,26 @@ enum ButtonReader {
                 if labels.contains(where: { $0.inBand && ($0.action == .pass || $0.isHint) }),
                     !labels.contains(where: { $0.inBand && $0.action == .play })
                 {
-                    let narrow = scaledWords(
-                        image, region: CGRect(x: 0.12, y: 0.43, width: 0.76, height: 0.29), reference: 1280)
+                    let band = CGRect(x: 0.12, y: 0.43, width: 0.76, height: 0.29)
+                    let narrow = scaledWords(image, region: band, reference: 1280)
                     if hasBlockingPrompt(narrow) { return result }
                     addLabels(narrow)
+                    // 小窗的绿色描边有时与白字粘连。只在“不出”和“提示”同排时换尺度复读，
+                    // 仍须读出完整的“出牌”，不能直接根据另两个按钮推算点击位置。
+                    if !labels.contains(where: { $0.inBand && $0.action == .play }),
+                        let hint = labels.first(where: { $0.inBand && $0.isHint }),
+                        labels.contains(where: {
+                            $0.inBand && $0.action == .pass && $0.x < hint.x && abs($0.y - hint.y) < 0.025
+                        })
+                    {
+                        let retry = scaledWords(image, region: band, reference: 1180)
+                        if hasBlockingPrompt(retry) { return result }
+                        addLabels(
+                            retry.filter {
+                                clean($0.text) == "出牌" && $0.box.midX > hint.x
+                                    && abs($0.box.midY - hint.y) < 0.025
+                            })
+                    }
                 }
             }
             if needRetry(labels) { addLabels(strip.reversedWords()) }

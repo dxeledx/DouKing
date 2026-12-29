@@ -75,6 +75,7 @@ final class MaxEngine {
     {
         queue.sync {
             do {
+                let prepared = self.worker?.isRunning == true && self.root == root
                 try self.start(root)
                 guard let worker, let input, let output else { throw RoundError("Max 未启动") }
                 serial += 1
@@ -82,7 +83,9 @@ final class MaxEngine {
                 item.id = serial
                 // 计时器只属于本次请求，不能在下一回合终止仍在服务的进程。
                 let timeout = DispatchSource.makeTimerSource(queue: .global())
-                timeout.schedule(deadline: .now() + 35)
+                // 首次加载模型需要更长时间。已预热的单手若迟迟不返回，应让后续轮次
+                // 有机会重启进程并计算，避免过期搜索占住整条决策队列。
+                timeout.schedule(deadline: .now() + (prepared && request.mode != "warmup" ? 9 : 35))
                 timeout.setEventHandler { if worker.isRunning { worker.terminate() } }
                 timeout.resume()
                 defer { timeout.cancel() }

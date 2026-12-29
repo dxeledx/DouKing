@@ -46,6 +46,7 @@ struct SampleScene: Encodable {
     let targets: [String: [CGFloat]]
     let offered: [String]
     let rowEnabled, settlement, managed, coveredDouble, dragging, previewOnly: Bool
+    let cancelManaged: [CGFloat]?
     let issue: String
     let regions: [String: [CGFloat]]
 
@@ -68,6 +69,7 @@ struct SampleScene: Encodable {
         rowEnabled = e.rowEnabled
         settlement = e.settlement
         managed = e.managed
+        cancelManaged = scene.buttons.cancelManaged?.sampleBox
         previewOnly = scene.previewOnly
         dragging = e.dragging
         coveredDouble = e.coveredDouble
@@ -83,8 +85,12 @@ struct SampleRound: Encodable {
     let bids, doubles: [Int]
     let inferredPasses: [Int]
     let inferredPlays: [Int]
+    let unknownCount: Int
+    let possibleHistories: Int
     let replayedPlays: [Int]
     let segmentStart: [String: Int]?
+    // 快照中的 counts 和 spent 按我、右、左排列，leader 是这一段的首个行动者。
+    let snapshot: ResumeSnapshot?
     let savedHistory: [String]?
     let blindOffer, missingBottom: Bool
     let plays: [[String]]
@@ -105,6 +111,9 @@ struct SampleRound: Encodable {
         doubles = state.doubles
         inferredPasses = state.inferredPasses.sorted()
         inferredPlays = state.inferredPlays.sorted()
+        unknownCount = state.unknownCount
+        possibleHistories = state.possibleHistories.count
+        snapshot = state.snapshot
         replayedPlays = state.replayedPlays.sorted()
         savedHistory = state.savedHistory.isEmpty ? nil : state.savedHistory
         segmentStart = state.segmentCounts.map { counts in

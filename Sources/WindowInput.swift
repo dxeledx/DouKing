@@ -22,6 +22,13 @@ enum InputRoute: String, CaseIterable, Identifiable {
     }
 }
 
+// 暂时不能投递时尚未发出鼠标按下，等待下一帧即可。已提交的动作只能由画面回执确认。
+enum ClickAttempt {
+    case posted
+    case wait(String)
+    case stop(String)
+}
+
 /// 主线程单击器。只负责投递一对按下/释放事件，牌面和按钮回读由上层处理。
 final class WindowInput {
     var onStop: ((String) -> Void)?
@@ -231,11 +238,11 @@ final class WindowInput {
     }
 
     @discardableResult
-    func click(_ point: CGPoint, frame: CGImage) -> String? {
+    func click(_ point: CGPoint, frame: CGImage) -> ClickAttempt {
         precondition(Thread.isMainThread)
-        guard ready, let target, let feed, target == feed.target else { return "所选窗口尚未就绪" }
+        guard ready, let target, let feed, target == feed.target else { return .stop("所选窗口尚未就绪") }
         guard !pressing, let info = feed.info(for: frame), info.time >= acceptAfter else {
-            return "等待点击后的新画面，请重新核对"
+            return .wait("等待点击后的新画面")
         }
         guard let bounds = Self.bounds(of: target), bounds == info.bounds,
             let position = Self.location(
@@ -243,26 +250,28 @@ final class WindowInput {
                 content: info.content, bounds: bounds),
             let main = NSScreen.screens.first
         else {
-            return "窗口尺寸或位置已变化，请重新核对牌面"
+            return .wait("正在重新定位窗口")
         }
         let screenPoint = NSPoint(x: position.x, y: main.frame.maxY - position.y)
         guard Self.hasAccess else {
             let reason = "系统已停止允许当前进程发送点击，请打开「权限」重新检测"
-            interrupt(reason)
-            return reason
+            return .stop(reason)
         }
         let inFront =
             Self.foreground(target)
             && NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == Int(target.id)
-        guard Self.controlsIdle, inFront || route != .foreground
-        else {
+        guard Self.controlsIdle else { return .wait("等待按键或鼠标松开") }
+        guard inFront || route != .foreground else {
             let reason = "窗口被遮挡、失焦或输入受阻，已停止自动操作"
-            interrupt(reason)
-            return reason
+            return .stop(reason)
         }
-        return dispatchPair(
+        if let issue = dispatchPair(
             target: target, bounds: bounds, position: position, screen: main,
             command: route == .background && !inFront)
+        {
+            return .stop(issue)
+        }
+        return .posted
     }
 
     private func dispatchPair(

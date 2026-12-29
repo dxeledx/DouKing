@@ -191,17 +191,18 @@ struct PlayPanel: View {
 
     private var counter: some View {
         let unseen = desk.round.unseen
+        let unknown = desk.round.unknownCount
         return VStack(spacing: 6) {
             HStack {
                 Text("记牌器").font(.system(size: 14, weight: .bold))
                 Spacer()
                 Text(
                     unseen.isEmpty
-                        ? (desk.round.segmentCounts == nil ? "等待手牌" : "仅记录接入后的动作")
-                        : "手外未出 \(unseen.values.reduce(0, +)) 张"
+                        ? "等待手牌"
+                        : (unknown > 0 ? "有 \(unknown) 张未知 · 显示上限" : "手外未出 \(unseen.values.reduce(0, +)) 张")
                 )
                 .font(.system(size: 12)).monospacedDigit().foregroundStyle(Felt.slate)
-                .help("扣除本人手牌和三家已出牌，包含其他玩家未打出的公开底牌")
+                .help(unknown > 0 ? "扣除已知点数后的上限。各列相加包含暂时未知的点数。" : "扣除本人手牌和三家已出牌，包含其他玩家未打出的公开底牌")
             }
             HStack(spacing: 0) {
                 ForEach(Pack.ranks, id: \.self) { rank in
@@ -225,7 +226,7 @@ struct PlayPanel: View {
                             }.padding(.horizontal, 1.5)
                     }
                     .frame(maxWidth: .infinity)
-                    .help(rank + "  " + (count.map { "手外未出 \($0) 张" } ?? "未识别"))
+                    .help(rank + "  " + (count.map { unknown > 0 ? "最多剩 \($0) 张" : "手外未出 \($0) 张" } ?? "未识别"))
                 }
             }
             .padding(.vertical, 5).padding(.horizontal, 3)

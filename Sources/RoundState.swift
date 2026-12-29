@@ -25,6 +25,15 @@ enum Pack {
     }
 }
 
+// 快照以屏幕座位顺序（我、右、左）记录本轮开始前的张数与已知点数下界。
+// 已消失的牌只在引擎内部采样，不写成确切的历史动作。
+struct ResumeSnapshot: Codable, Equatable {
+    let counts: [Int]
+    let leader: Int
+    let landlord: Int?
+    let spent: [[String]]
+}
+
 struct MoveRequest: Codable, Equatable {
     var id = 0
     var mode: String
@@ -35,6 +44,10 @@ struct MoveRequest: Codable, Equatable {
     var doubles: [Int]
     var plays: [[String]]
     var remaining: [Int]?
+    // 漏牌时只把合法的候选历史送入引擎，主记录仍明确保留未知点数。
+    var alternatives: [[[String]]]?
+    var targets: [[String]]?
+    var snapshot: ResumeSnapshot?
 }
 
 struct MoveReply: Codable {
@@ -81,12 +94,22 @@ struct RoundState: Equatable {
     var inferredPasses = Set<Int>()
     var inferredPlays = Set<Int>()
     var replayedPlays = Set<Int>()
-    // 中途连接的部分牌局从某次已确认的自由领出开始。保留公开张数，不伪造首叫者、
-    // 地主或已经消失的牌。只有取得完整历史时才允许把牌局交给 Max 和自动点击器。
+    // 仅在漏掉整手、但牌数和轮转已经核实时维护。每条候选都通过 play 的完整校验。
+    var possibleHistories = [[[String]]]()
+    // 历史截断后，接入时的总减牌量减去此前实读的牌，才是无法追溯的点数数量。
+    var unknownCount: Int {
+        if let snapshot {
+            return max(0, 54 - snapshot.counts.reduce(0, +) - snapshot.spent.reduce(0) { $0 + $1.count })
+        }
+        return plays.reduce(0) { $0 + $1.filter { $0 == "?" }.count }
+    }
+    // 中途连接或连续缺帧时保留可验证的当前一轮。底牌若属于本人，已经在快照手牌中。
     var segmentCounts: [Seat: Int]?
+    var snapshot: ResumeSnapshot?
     var savedHistory = [String]()
-    var leadSeat: Seat? { segmentCounts == nil ? landlord : .me }
+    var leadSeat: Seat? { segmentCounts == nil ? landlord : Seat(rawValue: snapshot?.leader ?? 0) }
     var landlord: Seat? {
+        if let snapshot { return snapshot.landlord.flatMap(Seat.init(rawValue:)) }
         guard let first else { return nil }
         if mode == "pure" { return first }
         guard let high = bids.max(), high > 0, high == 3 || bids.count == 3,
@@ -110,7 +133,8 @@ struct RoundState: Equatable {
         case .bid: return "叫分"
         case .reveal: return blindOffer ? "亮底前加倍" : "等底牌"
         case .double: return "加倍"
-        case .play: return segmentCounts != nil ? "中途记牌" : (missingBottom ? "出牌 · 底牌待补" : "出牌")
+        case .play:
+            return snapshot != nil ? "快照恢复" : (missingBottom ? "出牌 · 底牌待补" : (unknownCount > 0 ? "已续接" : "出牌"))
         case .end: return "已结束"
         }
     }
@@ -126,9 +150,22 @@ struct RoundState: Equatable {
     var rival: [String] {
         plays.suffix(2).reversed().first { !$0.isEmpty } ?? []
     }
+    var rivalOptions: [[String]] {
+        guard !possibleHistories.isEmpty else { return [rival] }
+        var targets = [[String]]()
+        for moves in possibleHistories {
+            let current = moves.suffix(2).reversed().first { !$0.isEmpty } ?? []
+            if !targets.contains(current) { targets.append(current) }
+        }
+        return targets
+    }
+    func safePlay(_ cards: [String]) -> Bool {
+        rivalOptions.allSatisfy { PlayRules.legal(cards, beating: $0) }
+            && Pack.removing(cards, from: hand) != nil
+    }
     var remaining: [Seat: Int] {
-        if var counts = segmentCounts {
-            for (i, p) in plays.enumerated() { counts[Seat.me.next(i), default: 0] -= p.count }
+        if var counts = segmentCounts, let leadSeat {
+            for (i, p) in plays.enumerated() { counts[leadSeat.next(i), default: 0] -= p.count }
             return counts
         }
         guard first != nil else { return [:] }
@@ -144,16 +181,20 @@ struct RoundState: Equatable {
         return plays.enumerated().filter { lord.next($0.offset) == seat }.flatMap(\.element)
     }
     var hand: [String] {
-        let all = initial + (landlord == .me ? bottom : [])
+        let all = initial + (landlord == .me && segmentCounts == nil ? bottom : [])
         return Pack.ordered(Pack.removing(played(.me), from: all) ?? [])
     }
-    // 两家的未打出牌合计。底牌已包含在地主 20 张中，绝不能再从总数中扣第二次。
+    // 有缺口时每个点数显示仍可能在外面的张数上限，不能把各列上限相加当成实际余量。
+    // 底牌已包含在地主 20 张中，绝不能再从总数中扣第二次。
     var unseen: [String: Int] {
-        guard segmentCounts == nil, initial.count == 17 || (missingBottom && initial.count == 20) else {
+        guard snapshot != nil || initial.count == 17 || (missingBottom && initial.count == 20) else {
             return [:]
         }
         var pool = Pack.full
-        for c in hand + plays.flatMap({ $0 }) { pool[c, default: 0] -= 1 }
+        if let snapshot {
+            for c in snapshot.spent.joined() { pool[c, default: 0] -= 1 }
+        }
+        for c in hand + plays.flatMap({ $0 }) where c != "?" { pool[c, default: 0] -= 1 }
         return pool
     }
     var records: [(Seat, String)] {
@@ -162,13 +203,13 @@ struct RoundState: Equatable {
         for (i, b) in bids.enumerated() { rows.append((first.next(i), b == 0 ? "不叫" : "叫 \(b) 分")) }
         guard let lord = leadSeat else { return rows }
         if segmentCounts != nil {
-            rows.append((.me, "中途接入 · 剩 \(initial.count) 张"))
+            rows.append((.me, "局面续接 · 剩 \(initial.count) 张"))
         } else {
             rows.append((lord, "地主 · 底牌 " + (bottom.isEmpty ? "待识别" : Pack.display(bottom))))
         }
         for (i, d) in doubles.enumerated() { rows.append((lord.next(i + 1), d == 1 ? "加倍" : "不加倍")) }
         for (i, p) in plays.enumerated() {
-            let label = p.isEmpty ? "不出" : Pack.display(p)
+            let label = p.contains("?") ? "点数未知 · \(p.count) 张" : (p.isEmpty ? "不出" : Pack.display(p))
             let inferred = p.isEmpty ? inferredPasses.contains(i) : inferredPlays.contains(i)
             rows.append((lord.next(i), label + (inferred ? "（推断）" : (replayedPlays.contains(i) ? "（回查）" : ""))))
         }
@@ -181,6 +222,14 @@ struct RoundState: Equatable {
         return result
     }
     var request: MoveRequest? {
+        if let snapshot {
+            guard next == .me, phase == .play, hand.count == remaining[.me],
+                !plays.contains(where: { $0.contains("?") })
+            else { return nil }
+            return MoveRequest(
+                mode: "snapshot", seat: 0, hand: hand, bottom: bottom, bids: [], doubles: [], plays: plays,
+                remaining: Seat.allCases.compactMap { remaining[$0] }, snapshot: snapshot)
+        }
         guard next == .me, let first, initial.count == 17 || (missingBottom && initial.count == 20),
             hand.count == remaining[.me]
         else { return nil }
@@ -189,10 +238,18 @@ struct RoundState: Equatable {
                 mode: "covered", seat: (3 - first.rawValue) % 3, hand: hand, bottom: [], bids: bids,
                 doubles: [], plays: [])
         }
-        return MoveRequest(
+        var result = MoveRequest(
             mode: missingBottom ? "partial" : mode, seat: (3 - first.rawValue) % 3, hand: hand, bottom: bottom,
             bids: bids,
             doubles: doubles, plays: plays, remaining: (0..<3).compactMap { remaining[first.next($0)] })
+        if !possibleHistories.isEmpty {
+            // 按点数顺序分层取样，避免把所有分支都交给搜索而耗尽倒计时。
+            let n = possibleHistories.count
+            let indices = n <= 3 ? Array(0..<n) : [n / 2, 0, n - 1]
+            result.alternatives = indices.map { possibleHistories[$0] }
+            result.targets = rivalOptions
+        }
+        return result
     }
     mutating func start(_ seat: Seat, hand: [String], mode: String) throws {
         guard hand.count == 17, Pack.valid(hand), ["pure", "full", "bid123"].contains(mode) else {
@@ -243,6 +300,10 @@ struct RoundState: Equatable {
         doubles.append(value)
     }
     mutating func play(_ cards: [String]) throws {
+        if !possibleHistories.isEmpty {
+            try extendHistories([cards])
+            return
+        }
         guard phase == .play, let s = next, let lord = leadSeat, cards.count <= (remaining[s] ?? 0),
             PlayRules.legal(cards, beating: rival)
         else { throw RoundError("出牌顺序或牌型冲突，请核对") }
@@ -255,16 +316,79 @@ struct RoundState: Equatable {
         guard reserved.count <= (remaining[lord] ?? 0) - (s == lord ? cards.count : 0) else {
             throw RoundError("地主余牌不足以包含未打出的底牌")
         }
-        let known = hand + plays.flatMap { $0 } + (s == .me ? [] : cards)
+        var known = hand + plays.flatMap { $0 } + (s == .me ? [] : cards)
+        if let snapshot { known += snapshot.spent.flatMap { $0 } }
         guard Pack.valid(known + (lord == .me ? [] : reserved)) else {
             throw RoundError("点数超出一副牌或与公开底牌冲突")
         }
         plays.append(Pack.ordered(cards))
     }
+
+    // 只补对手单张。下一手会继续淘汰与整副牌、公开底牌或跟牌关系冲突的候选。
+    mutating func missedSingle() throws {
+        guard phase == .play, snapshot == nil, let next, next != .me, !missingBottom, unknownCount < 2 else {
+            throw RoundError("需要重新核对桌面")
+        }
+        let index = plays.count
+        try extendHistories(Pack.ranks.map { [$0] })
+        if !plays[index].contains("?") { inferredPlays.insert(index) }
+    }
+
+    private mutating func extendHistories(_ choices: [[String]]) throws {
+        let bases = possibleHistories.isEmpty ? [plays] : possibleHistories
+        var paths = [[[String]]]()
+        for history in bases {
+            for move in choices {
+                var trial = self
+                trial.possibleHistories = []
+                trial.plays = history
+                guard (try? trial.play(move)) != nil else { continue }
+                paths.append(trial.plays)
+            }
+        }
+        guard !paths.isEmpty else { throw RoundError("后续动作与剩余候选都不相符") }
+        mergeHistories(paths)
+    }
+
+    private mutating func mergeHistories(_ paths: [[[String]]]) {
+        guard let head = paths.first else { return }
+        var common = head
+        for i in head.indices {
+            if paths.dropFirst().contains(where: { $0[i] != head[i] }) {
+                common[i] = Array(repeating: "?", count: head[i].count)
+            } else if plays.indices.contains(i), plays[i].contains("?") {
+                inferredPlays.insert(i)
+            }
+        }
+        plays = common
+        possibleHistories = paths.count > 1 ? paths : []
+    }
+
+    mutating func resolveVisible(_ e: Evidence) {
+        guard !possibleHistories.isEmpty, let lead = leadSeat, !plays.isEmpty else { return }
+        for i in plays.indices.suffix(2) where plays[i].contains("?") {
+            let seat = lead.next(i)
+            guard let observed = e.played[seat], !observed.isEmpty, e.remaining[seat] == remaining[seat] else {
+                continue
+            }
+            let matching = possibleHistories.filter { $0[i] == observed }
+            if !matching.isEmpty {
+                mergeHistories(matching)
+                inferredPlays.remove(i)
+            }
+        }
+    }
     mutating func undo() {
         ended = false
         if !plays.isEmpty {
             plays.removeLast()
+            if !possibleHistories.isEmpty {
+                var seen = Set<[[String]]>()
+                let prefixes = possibleHistories.map { Array($0.dropLast()) }.filter {
+                    seen.insert($0).inserted
+                }
+                mergeHistories(prefixes)
+            }
             inferredPasses.remove(plays.count)
             inferredPlays.remove(plays.count)
             replayedPlays.remove(plays.count)

@@ -114,6 +114,55 @@ impl DouDizhuEnv {
             .map_err(PyValueError::new_err)
     }
 
+    /// 在当前一轮领出前重建快照。省略的前缀只按各席已打点数扣除，不虚构动作、
+    /// 过牌或模型时序缓存。规则环境和微步环境必须由同一副牌的纯出牌模式初始化。
+    pub fn resume_lead(
+        &mut self,
+        mut ftt: PyRefMut<'_, FttSingleEnvV6>,
+        leader: usize,
+        spent: Vec<Vec<u8>>,
+    ) -> PyResult<()> {
+        if leader >= 3 || spent.len() != 3 || ftt.slot.mode != vec_ftt_v6::RuleModeV6::PurePlay {
+            return Err(PyValueError::new_err("需要三席纯出牌快照"));
+        }
+        if self.game.seat_hands != ftt.slot.game.seat_hands
+            || self.game.three_landlord_cards_init != ftt.slot.game.three_landlord_cards_init
+        {
+            return Err(PyValueError::new_err("两个环境的起始牌不一致"));
+        }
+        let mut removed = [cards::EMPTY_CARDS; 3];
+        for (i, pile) in spent.iter().enumerate() {
+            if pile.len() >= [20, 17, 17][i] {
+                return Err(PyValueError::new_err("快照中已有一席出完"));
+            }
+            removed[i] = env_vec_to_counts(pile).map_err(PyValueError::new_err)?;
+            if !cards::can_subtract(&self.game.seat_hands[i], &removed[i]) {
+                return Err(PyValueError::new_err("快照扣牌与起始牌冲突"));
+            }
+        }
+        for g in [&self.game, &ftt.slot.game] {
+            if g.phase != Phase::Playing || !g.play_history.is_empty()
+                || g.role_to_seat != [0, 1, 2] || g.played_by_role != [cards::EMPTY_CARDS; 3]
+            {
+                return Err(PyValueError::new_err("只能在新建的领出局面恢复"));
+            }
+        }
+        // 两边全部验证完毕再同时修改，防止一边已推进、另一边停在原发牌状态。
+        for g in [&mut self.game, &mut ftt.slot.game] {
+            for (seat, pile) in removed.iter().enumerate() {
+                cards::subtract_in_place(&mut g.seat_hands[seat], pile);
+            }
+            g.played_by_role = removed;
+            for (left, n) in g.three_landlord_cards_rem.iter_mut().zip(removed[0]) {
+                *left = left.saturating_sub(n);
+            }
+            g.current_role = g.seat_to_role[leader];
+            g.last_valid_role = g.current_role;
+            g.spring = false;
+        }
+        Ok(())
+    }
+
     /// 当前阶段字符串："bidding" | "doubling" | "playing" | "over"
     #[getter]
     pub fn phase(&self) -> &'static str {

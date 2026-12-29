@@ -1,4 +1,4 @@
-"""DouKing 本机决策进程。每行接收一份完整的已确认牌局，输出一行 JSON。"""
+"""DouKing 本机决策进程。每行接收已确认的牌局、候选历史或当前快照，输出一行 JSON。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import random
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +24,11 @@ PHASES = ("bidding", "doubling", "playing")
 
 
 class Unavailable(Exception):
-    """保留牌局和识别结果，待用户确认后再重新决策。"""
+    """保留牌局和识别结果，下一次取得有效画面后重新决策。"""
+
+
+class InconsistentSearch(Unavailable):
+    """同一公开局面在两种未见牌分配下没有得到一致搜索结果。"""
 
 
 def load_player():
@@ -61,9 +66,14 @@ def cards(values, name, *, allow_pass=False):
     return counts
 
 
+def integer(value):
+    # JSON 的布尔值在 Python 中是 int 的子类，不能当座位、张数或请求编号使用。
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def numbers(values, hi, name):
     if not isinstance(values, list) or len(values) > 3 or not all(
-        type(x) is int and 0 <= x <= hi for x in values
+        integer(x) and 0 <= x <= hi for x in values
     ):
         raise Unavailable(f"{name}记录无效")
     return values
@@ -79,6 +89,8 @@ class Position:
     known: list[Counter]
     history: list[tuple[int, int, list[int]]]
     phase: int
+    # 仅在牌史中断后使用。计数按固定地主、下家、上家排列；不作为真实动作写到历史。
+    prefix: tuple[int, list[list[int]]] | None = None
 
     def deal(self, reverse: bool):
         # 只给两位玩家分配未见牌。底牌未揭晓时，最后三张同样参与置换。
@@ -108,7 +120,7 @@ def parse(data: dict) -> Position:
             raise Unavailable("当前不是起手阶段")
         mode = "bid123" if mode == "bid" else "pure"
     seat = data.get("seat", len(bids) if legacy else None)
-    if type(seat) is not int or seat not in range(3):
+    if not integer(seat) or seat not in range(3):
         raise Unavailable("请核对本家座位")
     hand = cards(data.get("hand"), "本家手牌")
     bottom = cards(data.get("bottom"), "底牌", allow_pass=True)
@@ -192,6 +204,9 @@ def observe(player, seat, phase):
 def evaluate(player, pos, deal):
     player.reset(*deal, mode=pos.mode)
     rules = player.adapter.rs_env
+    if pos.prefix is not None:
+        leader, spent = pos.prefix
+        rules.resume_lead(player.adapter.ftt_env, leader, spent)
     visible = []
     for i, (phase, actor, action) in enumerate(pos.history):
         # 每步交给 Rust 规则环境检查合法动作；仅本人已发生的动作进入本人时序记忆。
@@ -223,8 +238,19 @@ def suggest(player, pos):
     deal = pos.deal(False)
     visible, move = evaluate(player, pos, deal)
     alternate = pos.deal(True)
-    if alternate != deal and (visible, move) != evaluate(player, pos, alternate):
-        raise Unavailable("未见牌分配影响本家决策，请暂停并重新核对")
+    if alternate != deal:
+        other_visible, other_move = evaluate(player, pos, alternate)
+        if visible != other_visible:
+            raise Unavailable("两组本家公开输入不一致，等待新画面")
+        if move != other_move:
+            # 残局搜索有节点预算和共享置换表。仅当公开输入逐步完全相同而返回动作
+            # 不同时，倒序复算两次。仍有分歧就舍弃此候选，不能采纳首次返回的某一手。
+            check, again = evaluate(player, pos, alternate)
+            final, move = evaluate(player, pos, deal)
+            if visible != check or visible != final:
+                raise Unavailable("复算时本家公开输入不一致，等待新画面")
+            if again != move:
+                raise InconsistentSearch("两次搜索有分歧，正在重新核对牌局")
     if pos.phase == 0:
         return "bid", move[0], [], f"叫 {move[0]} 分" if move[0] else "不叫"
     if pos.phase == 1:
@@ -240,7 +266,7 @@ def covered_double(player, data):
     bids = numbers(data.get("bids"), 3, "叫分")
     seat = data.get("seat")
     hand = cards(data.get("hand"), "本家手牌")
-    if type(seat) is not int or seat not in range(3) or hand.total() != 17:
+    if not integer(seat) or seat not in range(3) or hand.total() != 17:
         raise Unavailable("亮底前需要完整的 17 张手牌和座位")
     if any(data.get(key) != [] for key in ("bottom", "doubles", "plays")):
         raise Unavailable("亮底前不能传入底牌、加倍或出牌结果")
@@ -291,7 +317,7 @@ def partial_play(player, data):
         raise Unavailable("尚未确定地主")
     seat = data.get("seat")
     history = data.get("plays")
-    if type(seat) is not int or seat not in range(3) or not isinstance(history, list) or len(history) > 162:
+    if not integer(seat) or seat not in range(3) or not isinstance(history, list) or len(history) > 162:
         raise Unavailable("座位或出牌记录无效")
     landlord = bids.index(max(bids)) if bids else 0
     hand = cards(data.get("hand"), "本家手牌")
@@ -334,6 +360,168 @@ def partial_play(player, data):
                 consensus=(count == len(replies)))
 
 
+def common_plays(hand, targets):
+    """以实际手牌求所有可能跟牌目标的合法动作交集，不能对一个猜测的点数直接点击。"""
+    import doudizhu_rs
+
+    if not isinstance(targets, list) or not 1 <= len(targets) <= 15:
+        raise Unavailable("跟牌目标不完整")
+    common = None
+    for row in targets:
+        rival = cards(row, "待压手牌", allow_pass=True)
+        moves = doudizhu_rs.legal_moves_from_counts(
+            [hand[k] for k in LABELS], [rival[k] for k in LABELS], 0 if row else 2
+        )
+        legal = {tuple(sorted(move)) for move in moves}
+        common = legal if common is None else common & legal
+    if not common:
+        raise Unavailable("需要核对当前领出或跟牌状态")
+    return common
+
+
+def recovered_choice(player, positions, legal):
+    """历史有缺口时用 Max 对多组可能局面表决。只返回在全部当前目标下都合法的动作。"""
+    votes = Counter()
+    checked = False
+    start = time.monotonic()
+    for pos in positions:
+        # 完整搜索可能耗时数秒。已有可用答案后，不为额外采样耗尽出牌倒计时。
+        if votes and time.monotonic() - start > 1.4:
+            break
+        try:
+            result = suggest(player, pos)
+        except InconsistentSearch:
+            continue
+        checked = True
+        move = tuple(sorted(RANKS[rank] for rank in result[2]))
+        if result[0] == "play" and move in legal:
+            votes[move] += 1
+            if votes[move] == 2:
+                break
+    if not checked:
+        raise InconsistentSearch("候选搜索有分歧，等待下一帧重试")
+    if votes:
+        move = votes.most_common(1)[0][0]
+    elif () in legal:
+        # 跟牌点数仍有歧义时，不能提交可能压不住的牌。自由领出不会进入此分支。
+        move = ()
+    else:
+        raise Unavailable("尚未找到能核实的出牌")
+    ranks = [LABELS[v] for v in reversed(move)]
+    text = "出牌 " + " ".join(ranks) if ranks else "不出"
+    return dict(ok=True, kind="play", value=0, cards=ranks, text=text, consensus=len(votes) == 1)
+
+
+def uncertain_play(player, data):
+    history = data.get("plays")
+    candidates = data.get("alternatives")
+    if not isinstance(history, list) or not isinstance(candidates, list) or not 1 <= len(candidates) <= 3:
+        raise Unavailable("漏牌候选无效")
+    legal = common_plays(cards(data.get("hand"), "本家手牌"), data.get("targets"))
+
+    def positions():
+        for seq in candidates:
+            if not isinstance(seq, list) or len(seq) != len(history):
+                raise Unavailable("候选历史长度不一致")
+            for seen, guess in zip(history, seq):
+                if seen != guess and not (seen == ["?"] and isinstance(guess, list) and len(guess) == 1):
+                    raise Unavailable("候选改动了已确认记录")
+            pos = parse(dict(data, plays=seq))
+            if pos.phase != 2:
+                raise Unavailable("仅在出牌阶段恢复")
+            yield pos
+
+    return recovered_choice(player, positions(), legal)
+
+
+def snapshot_play(player, data):
+    """重建当前轮的公开快照。无法还原的历史只做牌量估计，保留已经看到的后缀动作。"""
+    snap = data.get("snapshot")
+    if (
+        not isinstance(snap, dict) or not integer(data.get("seat")) or data["seat"] != 0
+        or data.get("bids") != [] or data.get("doubles") != []
+    ):
+        raise Unavailable("恢复快照缺少座位信息")
+    start = numbers(snap.get("counts"), 20, "接入余量")
+    current = numbers(data.get("remaining"), 20, "当前余量")
+    if len(start) != 3 or len(current) != 3 or min(current) <= 0:
+        raise Unavailable("需要三家当前余量")
+    leader, lord = snap.get("leader"), snap.get("landlord")
+    if not integer(leader) or leader not in range(3) or (
+        lord is not None and (not integer(lord) or lord not in range(3))
+    ):
+        raise Unavailable("恢复座位无效")
+    history = data.get("plays")
+    prefix = snap.get("spent")
+    if not isinstance(prefix, list) or len(prefix) != 3 or not isinstance(history, list) or len(history) > 162:
+        raise Unavailable("恢复记录无效")
+    played = [cards(row, "已知前缀", allow_pass=True) for row in prefix]
+    hand = cards(data.get("hand"), "本家手牌")
+    bottom = cards(data.get("bottom"), "公开底牌")
+    if bottom.total() != 3 or hand.total() != current[0] or (leader + len(history)) % 3 != 0:
+        raise Unavailable("恢复画面与本家轮次不符")
+    # 坐标始终为本人、右家、左家。先把后缀各手加回，核实接入时的三家张数。
+    accounted = [hand.copy(), Counter(), Counter()]
+    remaining = start.copy()
+    actions = []
+    for i, row in enumerate(history):
+        actor = (leader + i) % 3
+        move = cards(row, "后缀动作", allow_pass=True)
+        remaining[actor] -= move.total()
+        accounted[actor] += move
+        actions.append((actor, sorted(move.elements())))
+    used = sum(played + accounted, Counter())
+    if remaining != current or accounted[0].total() != start[0] or used - DECK:
+        raise Unavailable("恢复牌量不守恒")
+    target = next((m for m in reversed(history[-2:]) if m), [])
+    legal = common_plays(hand, [target])
+
+    def positions():
+        # 用公开记录确定采样顺序。缺失点数和未见牌分配分开处理，后者仍进行双重核验。
+        rng = random.Random(bytes([leader, *start, *current, *sorted(used.elements())]))
+        roles = [lord] if lord is not None else [0, 1, 2]
+        valid = 0
+        for owner in roles * (3 if lord is not None else 1):
+            base = [r.copy() for r in played]
+            need = [(20 if s == owner else 17) - start[s] - base[s].total() for s in range(3)]
+            if min(need) < 0:
+                continue
+            # 未打出的底牌只可能在地主手中，不能抽给其他人。尽量保留已知底牌。
+            reserve = bottom - base[owner] - accounted[owner]
+            if reserve - (DECK - used) or reserve.total() > need[owner] + start[owner] - accounted[owner].total():
+                continue
+            kitty_pool = sorted(reserve.elements())
+            rng.shuffle(kitty_pool)
+            spend = max(0, len(kitty_pool) - (start[owner] - accounted[owner].total()))
+            if owner != 0:
+                spend = rng.randint(spend, min(need[owner], len(kitty_pool)))
+            base[owner].update(kitty_pool[:spend])
+            need[owner] -= spend
+            pool = sorted((DECK - used - reserve).elements())
+            rng.shuffle(pool)
+            if sum(need) > len(pool):
+                continue
+            for s in range(3):
+                base[s].update(pool[:need[s]])
+                del pool[:need[s]]
+            fixed = [base[s] + accounted[s] for s in range(3)]
+            fixed[owner].update(kitty_pool[spend:])
+            fixed[owner] -= bottom
+            order = [(owner + i) % 3 for i in range(3)]
+            if any(f.total() > 17 for f in fixed) or sum(fixed, bottom) - DECK:
+                continue
+            valid += 1
+            yield Position(
+                "pure", (-owner) % 3, hand, [current[s] for s in order], bottom, [fixed[s] for s in order],
+                [(2, (s - owner) % 3, move) for s, move in actions], 2,
+                ((leader - owner) % 3, [sorted(base[s].elements()) for s in order]),
+            )
+        if not valid:
+            raise Unavailable("底牌和当前余量不能组成有效快照")
+
+    return recovered_choice(player, positions(), legal)
+
+
 def main():
     player = None
     # 每行独立请求。合法性错误不会污染下一局，模型权重在同一进程内只装入一次。
@@ -341,7 +529,7 @@ def main():
         req_id = 0
         try:
             data = json.loads(line)
-            if not isinstance(data, dict) or type(data.get("id", 0)) is not int:
+            if not isinstance(data, dict) or not integer(data.get("id", 0)):
                 raise Unavailable("请求编号无效")
             req_id = data.get("id", 0)
             # 在预热界面装入权重，不创建虚构牌局或发送操作。
@@ -349,6 +537,12 @@ def main():
                 if player is None:
                     player = load_player()
                 print(json.dumps({"id": req_id, "ok": True, "text": "Max ready"}), flush=True)
+                continue
+            if data.get("mode") == "snapshot" or data.get("alternatives") is not None:
+                if player is None:
+                    player = load_player()
+                reply = snapshot_play(player, data) if data.get("mode") == "snapshot" else uncertain_play(player, data)
+                print(json.dumps(dict(id=req_id, **reply), ensure_ascii=False), flush=True)
                 continue
             if data.get("mode") == "partial":
                 if player is None:

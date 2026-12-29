@@ -160,6 +160,30 @@ enum TableReader {
         )
         .filter { $0.ratio >= 0.54 }
         let paper = shapes.filter { $0.density >= 0.50 }
+        // 结算瞬间，手牌区已空，中央的最后一手可能被手牌识别器读到。缩小窗口时
+        // 斜排的“胜利”不一定能被 OCR 读出，用右上角斜条和独立的牌列读取相互核对。
+        if !buttons.settlement, !buttons.managed, buttons.offered.isEmpty, buttons.targets.isEmpty,
+            regions["me"] == nil, regions["hand"] == nil, !hand.isEmpty, hand.count == knownHand.count,
+            hand.allSatisfy({ $0.usable && (0.47...0.66).contains($0.box.minY) && $0.box.maxY < 0.70 }),
+            Pack.ordered(hand.map(\.rank)) == Pack.ordered(knownHand)
+        {
+            let middle = paper.filter {
+                let box = px.norm($0.rect)
+                return abs(box.midX - 0.5) < 0.045 && (0.47...0.64).contains(box.minY)
+                    && (0.12...0.24).contains(box.height) && box.maxY < 0.84 && $0.ratio < 2.8
+                    && hasWinnerRibbon(px, $0.rect)
+            }
+            if middle.count == 1 {
+                let row = readRow(image, px, rect: middle[0].rect, custom: custom)
+                if row.count == hand.count,
+                    zip(hand, row).allSatisfy({ $0.rank == $1.rank && $0.box.intersects($1.box) })
+                {
+                    result.played[.me] = row
+                    result.remaining[.me] = 0
+                    return result
+                }
+            }
+        }
         // 小窗中的斜角胜利标记可能盖住牌边或无法被文字识别。仅当上一手确实只剩一张、
         // 当前手牌区已空、中央牌框左上角重新读到同一点数时，才认作本家出完。
         if hand.isEmpty, knownHand.count == 1, buttons.offered.isEmpty, buttons.targets.isEmpty,
@@ -255,9 +279,34 @@ enum TableReader {
             result.played.merge(rows) { exact, _ in exact }
         }
         result.turn = turn(px, buttons: buttons)
-        for (side, n) in countPair(px, buttons: buttons, played: result.played) { result.remaining[side] = n }
+        let bidding = buttons.offered.contains {
+            if case .bid = $0 { return true }
+            return false
+        }
+        for (side, n) in countPair(px, buttons: buttons, played: result.played) {
+            // 初始 17 张的叫分画面中不存在“对手只剩 7 张”。细窄的 1 被压缩后经常
+            // 消失，此时把该读数留空，不能用它阻塞已确认的起手叫分按钮。
+            if !bidding || hand.count != 17 || n == 17 { result.remaining[side] = n }
+        }
         result.landlord = identifyLandlord(result, words: buttons.words)
         return result
+    }
+
+    // 胜利角标从牌顶斜向右边缘。沿对角线的两端都必须有橙色，条带外应仍是牌纸。
+    private static func hasWinnerRibbon(_ px: TablePixels, _ rect: CGRect) -> Bool {
+        let edge = Int(rect.height * 0.59)
+        guard edge > 6, edge <= Int(rect.width) else { return false }
+        var upper = 0
+        var lower = 0
+        var outside = 0
+        for dy in 0..<edge {
+            let start = (Int(rect.minY) + dy) * px.width + Int(rect.maxX) - 1
+            for dx in 0..<edge where px.amber[start - dx] != 0 {
+                if dx + dy >= edge { outside += 1 } else if dx > dy { upper += 1 } else { lower += 1 }
+            }
+        }
+        let area = edge * edge
+        return upper * 14 > area && lower * 14 > area && outside * 16 < area
     }
 
     private static func table(
@@ -309,6 +358,25 @@ enum TableReader {
         }
         for seat in ambiguous { result[seat] = nil }
 
+        // 浅色天空、护栏会把一张小牌与整块背景连起来，导致纸面密度和外接框失真。
+        // 此时独立搜索头像内侧的牌角，再用同色花色和下方纸面验证。不能仅凭余量补点数。
+        if buttons.bids.isEmpty && buttons.doubles.isEmpty && !buttons.settlement {
+            for side in [Seat.left, .right]
+            where result[side] == nil && !ambiguous.contains(side)
+                && !buttons.passes.contains(side) && regions[key[side]!] == nil
+            {
+                let hits = shortRow(image, px, side: side, custom: custom)
+                if !hits.isEmpty,
+                    !hits.contains(where: { hit in
+                        regions.values.contains(where: { $0.intersects(hit.box) })
+                            || buttonBoxes.contains(where: { $0.intersects(hit.box) })
+                    })
+                {
+                    result[side] = hits
+                }
+            }
+        }
+
         // 手框覆盖自动区域的判定，但仍需要逐字可信和合法牌型，不能拿估计值补牌。
         for (seat, id) in key {
             guard let area = regions[id] else { continue }
@@ -339,6 +407,45 @@ enum TableReader {
 
     private static func plausible(_ row: [RankHit]) -> Bool {
         !row.isEmpty && row.allSatisfy { $0.score >= 0.686 } && PlayRules.legal(row.map(\.rank), beating: [])
+    }
+
+    private static func shortRow(_ image: CGImage, _ px: TablePixels, side: Seat, custom: [Glyph]) -> [RankHit]
+    {
+        let top = 0.155 + 0.82 * px.header
+        let area = CGRect(x: side == .left ? 0.185 : 0.55, y: top, width: 0.265, height: 0.233)
+        let row = RankReader.read(image, region: area, custom: custom)
+        guard (1...3).contains(row.count), plausible(row), let first = row.first,
+            row.map(\.rank) == Pack.ordered(row.map(\.rank))
+        else { return [] }
+        for (i, hit) in row.enumerated() {
+            let rect = hit.box.applying(CGAffineTransform(scaleX: px.w, y: px.h))
+            let h = rect.height
+            guard hit.score >= 0.74, !hit.rank.hasSuffix("王"), (0.024...0.068).contains(hit.box.height),
+                (0.19...0.415).contains(hit.box.midY),
+                abs(hit.box.minY - first.box.minY) < first.box.height * 0.23,
+                (0.72...1.35).contains(hit.box.height / first.box.height)
+            else { return [] }
+            if i > 0 && !(0.76...1.85).contains((hit.box.midX - row[i - 1].box.midX) * px.w / h) { return [] }
+            let ink: UInt8 = hit.red ? 2 : 1
+            var suit = 0
+            var paper = 0
+            var area = 0
+            let x0 = max(0, Int(rect.midX - h * 0.34))
+            let x1 = min(px.width, Int(rect.midX + h * 0.34))
+            let y0 = max(0, Int(rect.maxY))
+            let y1 = min(px.height, Int(rect.maxY + h * 1.40))
+            guard x1 > x0, y1 > y0 else { return [] }
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    let k = y * px.width + x
+                    if CGFloat(y) < rect.maxY + h * 0.94 && px.ink[k] == ink { suit += 1 }
+                    if px.paper[k] > 0 { paper += 1 }
+                    area += 1
+                }
+            }
+            guard suit * 24 > area, paper * 100 > area * 41 else { return [] }
+        }
+        return row
     }
 
     // 特效遮挡后剩下的白块高度不代表牌高。改用点数字高衡量字距、首尾留白和基线。

@@ -169,6 +169,10 @@ final class Desk: ObservableObject {
     private var touched = false
     private var watch: Timer?
     private var rulesFailure = ""
+    private var retryAfter: TimeInterval = 0
+    private var heldTurn: RoundState?
+    private var cancelInFlight = false
+    private var clearFrames = 0
     private var sourceGeneration: Int?
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     var region: CGRect? { regions[focusBand] }
@@ -213,15 +217,14 @@ final class Desk: ObservableObject {
             }
             return "本局结束"
         }
-        if lastScene?.facts.managed == true { return "托管中 · 继续记牌" }
-        if round.segmentCounts != nil {
-            if let next = round.next { return next == .me ? "轮到我 · 记牌中" : next.label + "行动中" }
+        if lastScene?.facts.managed == true {
+            return automatic ? "正在恢复接管" : "托管中 · 继续记牌"
         }
         if !unmatchedCounts.isEmpty {
             return lastScene?.facts.playing == true ? "轮到我 · 正在补记" : "正在核对出牌"
         }
         if !advice.isEmpty { return advice }
-        if !rulesFailure.isEmpty { return "本手未决策" }
+        if !rulesFailure.isEmpty { return "正在重新决策" }
         if key != nil { return "Max 计算中" }
         if round.phase == .waiting && cards.count == 17 { return "起手牌已识别" }
         if round.phase == .reveal { return "正在读底牌" }
@@ -258,9 +261,7 @@ final class Desk: ObservableObject {
             guard let self, self.live, !self.paused else { return }
             if let move = self.pendingMove, self.now - self.pendingTime > 5.5, move.before == self.round {
                 self.sampler?.event("timeout", reason: "未获画面确认")
-                self.disarm("动作未获画面确认，已停止。请核对本局记录")
-                self.pendingMove = nil
-                self.invalidateAdvice()
+                self.lockAttempt("未收到本手回执，保留接管并等待下一手")
             }
             if self.automatic && self.input.ready && self.now - self.lastTime > 4 && !self.warming {
                 self.disarm("共享画面中断，已停止自动操作")
@@ -310,10 +311,6 @@ final class Desk: ObservableObject {
         }
         guard live, !paused, !editingRound, !showingPermission else { return }
         updateAccess()
-        guard round.segmentCounts == nil else {
-            detail = "中途接入先记牌，下一局可开启自动操作"
-            return
-        }
         guard !warming else {
             detail = "等待文字识别预热完成后再开启"
             return
@@ -340,6 +337,9 @@ final class Desk: ObservableObject {
     }
 
     func resetRound() {
+        heldTurn = nil
+        cancelInFlight = false
+        clearFrames = 0
         skipped.removeAll()
         receipt = ""
         sampler?.finish("reset")
@@ -350,7 +350,7 @@ final class Desk: ObservableObject {
         observer = RoundObserver()
         round = observer.round
         invalidateAdvice()
-        detail = "等待新局叫分，或点校正恢复本局"
+        detail = "等待叫分，或从当前牌面自动恢复"
     }
 
     func editRound() {
@@ -398,7 +398,7 @@ final class Desk: ObservableObject {
         }
         if obstruction && automatic && touched {
             if let since = blockedSince, now - since > 3.5 {
-                disarm("选牌后未能确认，已停止。" + reason)
+                lockAttempt("选牌未确认，等待下一手自动续接")
                 return
             }
             if blockedSince == nil { blockedSince = now }
@@ -406,8 +406,28 @@ final class Desk: ObservableObject {
         show(reason)
     }
 
+    // 已发送但未确认的动作不能盲目重试。只锁住本次出手机会，继续观察原窗口和轮次。
+    private func lockAttempt(_ reason: String) {
+        heldTurn = round
+        pendingMove = nil
+        invalidateAdvice()
+        previous = nil
+        sampler?.event("hold_turn", reason: reason)
+        stableFailures = 0
+        receipt = "等待新回合"
+        show(reason)
+        refresh()
+    }
+
+    private func restoredDetail(_ request: MoveRequest) -> String? {
+        let next = automatic ? "继续自动操作" : "仅建议"
+        if request.snapshot != nil { return "已按当前局面恢复 · 前序估计 · " + next }
+        if request.alternatives != nil { return "已续接 · 有未知点数，按候选牌史决策 · " + next }
+        return nil
+    }
+
     private func decide(_ request: MoveRequest) {
-        guard key != request else { return }
+        guard key != request || (!rulesFailure.isEmpty && now >= retryAfter) else { return }
         invalidateAdvice()
         key = request
         let token = modelSerial
@@ -422,16 +442,18 @@ final class Desk: ObservableObject {
                 if stale { return }
                 guard reply.ok, reply.command != nil else {
                     self.rulesFailure = reply.text
-                    if self.automatic && request.mode != "partial" && request.mode != "covered" {
-                        self.disarm(reply.text)
-                    }
-                    self.show(reply.text)
+                    // 单次推理超时不能把这个请求永久缓存为失败，后续新帧按退避间隔重试。
+                    self.retryAfter = self.now + 1.2
+                    self.show(reply.text + " · 将按新画面重试")
+                    self.refresh()
                     return
                 }
                 self.advice = reply.text
                 self.actionTime = self.now
                 self.action = ConfirmedAction(self.round, reply)
-                if request.mode == "partial" {
+                if let detail = self.restoredDetail(request) {
+                    self.show(detail)
+                } else if request.mode == "partial" {
                     self.show(reply.consensus == true ? "底牌未读全 · 三组估计一致" : "底牌候选有分歧，仅显示建议")
                 } else {
                     self.show(self.automatic ? "按最新画面执行" : "仅建议 · 已核对本家手牌与公开记录")
@@ -440,6 +462,51 @@ final class Desk: ObservableObject {
                 self.refresh()
             }
         }
+    }
+
+    // 客户端超时后会自行进入托管。只有用户已经显式开启自动操作、连续两帧都出现
+    // 蓝色“取消托管”并且目标仍为同一游戏窗口时，才允许点击一次；未收到回读不连点。
+    private func recoverControl(_ scene: Scene, after prior: Scene?, frame: CGImage, capture: TimeInterval) {
+        if key != nil { invalidateAdvice() }
+        clearFrames = 0
+        guard automatic else {
+            hold("客户端托管中，继续记牌")
+            return
+        }
+        guard !cancelInFlight else {
+            hold("已点击取消托管，等待游戏恢复")
+            refresh()
+            return
+        }
+        guard live, !paused, pendingMove == nil, round.phase == .play, input.ready, input.canUse(frame),
+            now - capture < 0.95, let prior, !scene.previewOnly, !prior.previewOnly,
+            scene.dimensions == prior.dimensions,
+            scene.facts.managed, prior.facts.managed, !scene.facts.settlement, !prior.facts.settlement,
+            !scene.hand.isEmpty, scene.facts.hand == prior.facts.hand,
+            scene.facts.issue.isEmpty, prior.facts.issue.isEmpty,
+            let button = scene.buttons.cancelManaged, let old = prior.buttons.cancelManaged,
+            abs(button.midX - old.midX) < 0.008, abs(button.midY - old.midY) < 0.012
+        else {
+            hold("客户端托管中，正在确认取消托管按钮")
+            refresh()
+            return
+        }
+        switch input.click(CGPoint(x: button.midX, y: button.midY), frame: frame) {
+        case .wait(let why):
+            hold(why)
+            refresh()
+            return
+        case .stop(let why):
+            disarm(why)
+            return
+        case .posted: break
+        }
+        previous = nil
+        cancelInFlight = true
+        receipt = "已发送取消托管"
+        sampler?.event("cancel_managed")
+        show("已点击取消托管，等待新画面")
+        refresh()
     }
 
     private func consume(_ scene: Scene, frame: CGImage, capture: TimeInterval, recovered: BurstMove? = nil) {
@@ -497,13 +564,13 @@ final class Desk: ObservableObject {
         } catch {
             sample(scene, frame, capture, stable: stable, conflict: error.localizedDescription)
             if e.managed {
-                hold("游戏正在托管，继续跟踪公开出牌")
+                recoverControl(scene, after: prior, frame: frame, capture: capture)
                 refresh()
                 return
             }
             if automatic && pendingMove != nil && stable && !e.managed {
                 stableFailures += 1
-                if stableFailures >= 2 { disarm(error.localizedDescription) }
+                if stableFailures >= 2 { lockAttempt("动作回读冲突，正在重新对齐") }
             }
             hold(error.localizedDescription, obstruction: true)
             if !stable { refresh() }
@@ -512,7 +579,8 @@ final class Desk: ObservableObject {
         // 记录同一帧造成的真实状态变化后，再清理等待确认的点击及旧模型请求。
         let block = observer.block(e)
         let mismatch = block.flatMap { value in
-            ["不符", "缺失", "冲突", "漏记", "未读清", "手牌读到", "补记"].contains(where: value.contains) ? value : nil
+            ["不符", "缺失", "冲突", "漏记", "未读清", "手牌点数", "正在核对本家", "少了", "补记", "正在核对上一手"].contains(
+                where: value.contains) ? value : nil
         }
         sample(scene, frame, capture, stable: stable, conflict: mismatch)
         if round != observer.round {
@@ -522,13 +590,17 @@ final class Desk: ObservableObject {
             if let recovered, observer.round.replayedPlays.count > round.replayedPlays.count {
                 sampler?.event("recovered", reason: recovered.seat.label + " " + Pack.display(recovered.cards))
             }
-            if automatic && touched && pendingMove == nil && !e.managed { disarm("选牌期间局面改变，已停止") }
+            if automatic && touched && pendingMove == nil { previous = nil }
+            if observer.round.snapshot != nil && round.snapshot != observer.round.snapshot {
+                sampler?.event("resume_snapshot", reason: "三家余量与当前轮次已同步")
+                previous = nil
+            } else if observer.round.unknownCount > round.unknownCount {
+                sampler?.event("resume_gap", reason: "保留未识别的点数并按合法历史继续")
+            }
             round = observer.round
             pendingMove = nil
+            stableFailures = 0
             invalidateAdvice()
-        }
-        if round.segmentCounts != nil && automatic {
-            disarm("中途接入只跟踪牌面，自动操作已停止")
         }
         if round.phase == .end {
             note = "本局结束"
@@ -540,9 +612,29 @@ final class Desk: ObservableObject {
             note = e.managed ? "托管中 · 手牌已同步" : "手牌已同步 · 点击牌面可校正"
         }
         if e.managed {
-            if key != nil { invalidateAdvice() }
-            hold("游戏正在托管，继续记牌；取消托管后恢复操作")
+            recoverControl(scene, after: prior, frame: frame, capture: capture)
             return
+        }
+        if cancelInFlight {
+            clearFrames += 1
+            if clearFrames >= 2 {
+                cancelInFlight = false
+                receipt = "托管已解除"
+                sampler?.event("managed_cleared")
+            }
+        }
+        if let held = heldTurn {
+            // 两次快照都可能只有一手跟牌。对方余量已减少时，即使本家未减牌，机会也已经换过。
+            if held.phase == round.phase && held.next == round.next && held.hand == round.hand
+                && held.remaining == round.remaining && held.plays.count == round.plays.count
+                && held.bids == round.bids && held.doubles == round.doubles
+            {
+                hold("本手未获确认，不重复提交；轮次变化后自动续接")
+                refresh()
+                return
+            }
+            heldTurn = nil
+            receipt = "已恢复接管"
         }
         if pendingMove != nil {
             show("已提交，等待游戏确认")
@@ -577,7 +669,7 @@ final class Desk: ObservableObject {
             return
         }
         guard automatic else {
-            show(round.missingBottom ? "仅建议 · 底牌未读全，三组估计一致" : "仅建议 · 已核对本家手牌与公开记录")
+            show(restoredDetail(request) ?? (round.missingBottom ? "仅建议 · 底牌未读全，三组估计一致" : "仅建议 · 已核对本家手牌与公开记录"))
             return
         }
         guard input.ready else {
@@ -597,20 +689,36 @@ final class Desk: ObservableObject {
             return
         }
         guard e.rowEnabled, scene.hand.allSatisfy({ $0.box.minY >= 0.54 && $0.usable }) else {
-            disarm("手牌区域或按钮状态不可靠")
+            hold("正在重新定位手牌和按钮", obstruction: true)
+            refresh()
             return
         }
         // 选牌后只能用鼠标释放之后重新采集的原始图像。卡面改变时重新等待稳定帧。
+        // 选牌器内部有“已经点过”标记。只有按下确实已投递后才能保留这一标记；
+        // 门控在选牌计算期间发生变化时，必须回滚，避免把还没点过的牌当成已经抬起。
+        let beforeStep = action
         guard let step = action?.step(frame, scene: scene, observer: observer) else { return }
+        func send(_ point: CGPoint, move: SentMove? = nil) -> Bool {
+            switch input.click(point, frame: frame) {
+            case .posted:
+                sampler?.click(point, move: move, token: modelSerial, failure: nil)
+                return true
+            case .wait(let why):
+                action = beforeStep
+                previous = nil
+                hold(why)
+                refresh()
+                return false
+            case .stop(let why):
+                sampler?.click(point, move: move, token: modelSerial, failure: why)
+                disarm(why)
+                return false
+            }
+        }
         switch step {
         case .select(let point):
             lastHold = ""
-            let problem = input.click(point, frame: frame)
-            sampler?.click(point, token: modelSerial, failure: problem)
-            if let issue = problem {
-                disarm(issue)
-                return
-            }
+            guard send(point) else { return }
             blockedSince = nil
             previous = nil
             touched = true
@@ -618,12 +726,7 @@ final class Desk: ObservableObject {
             show("正在核对选牌效果")
         case .commit(let point, let move):
             lastHold = ""
-            let problem = input.click(point, frame: frame)
-            sampler?.click(point, move: move, token: modelSerial, failure: problem)
-            if let issue = problem {
-                disarm(issue)
-                return
-            }
+            guard send(point, move: move) else { return }
             previous = nil
             pendingMove = move
             receipt = "已提交 · 等待画面确认"
@@ -632,13 +735,30 @@ final class Desk: ObservableObject {
             show("已提交，等待游戏确认")
         case .wait(let reason):
             if let blockedSince, now - blockedSince > 3.5 {
-                disarm(reason + "，未能确认，已停止")
+                // 没有投递过鼠标事件时，本手仍可安全重读。只有确实发过的选牌才需要防重。
+                if touched {
+                    lockAttempt(reason + "，等待下一手自动恢复")
+                } else {
+                    self.blockedSince = nil
+                    previous = nil
+                    if let reply = action?.reply { action = ConfirmedAction(round, reply) }
+                    hold(reason + "，重新定位后继续")
+                    refresh()
+                }
                 return
             }
             if blockedSince == nil { blockedSince = now }
             show(reason)
             refresh()
-        case .stop(let reason): disarm(reason)
+        case .stop(let reason):
+            if touched {
+                lockAttempt(reason + "，等待下一手")
+            } else {
+                invalidateAdvice()
+                previous = nil
+                hold(reason + "，重新核对当前手牌")
+                refresh()
+            }
         }
     }
 

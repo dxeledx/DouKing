@@ -101,7 +101,6 @@ struct SentMove {
 struct RoundObserver {
     var round = RoundState()
     private var consumed = [Seat: [String]]()
-    private var leadChecks = 0
 
     mutating func replace(_ state: RoundState, visible: Evidence? = nil) {
         self = RoundObserver()
@@ -150,7 +149,7 @@ struct RoundObserver {
         return (e.playing && e.rowEnabled) || !(e.played[lord] ?? []).isEmpty
     }
 
-    // 只允许在确知本家仍为起手时接入固定地主局。中途接入且动作已消失时应手动补齐历史。
+    // 只允许在确知本家仍为起手时接入固定地主局。中途接入另走双帧核对的快照流程。
     private mutating func beginPlay(_ e: Evidence) throws {
         guard !e.doubling, e.doubles.isEmpty else { return }
         let lord = e.landlord ?? (e.hand.count == 20 ? .me : openingCounts(e))
@@ -243,35 +242,42 @@ struct RoundObserver {
         {
             return false
         }
-        if live, sent == nil, let recovered, recovered.before == before, before.next == recovered.seat {
-            // 旧帧只能修复尚未记账的一手。后续现场牌面继续按本帧规则校验，整段一起提交。
-            try candidate.round.play(recovered.cards)
-            candidate.round.replayedPlays.insert(before.plays.count)
-            candidate.consumed[recovered.seat] = recovered.cards
-            if let shown = e.played[recovered.seat], !shown.isEmpty {
-                try candidate.recoverNextLead(e, after: e)
+        do {
+            if live, sent == nil, let recovered, recovered.before == before, before.next == recovered.seat {
+                // 旧帧只能修复尚未记账的一手。后续现场牌面继续按本帧规则校验，整段一起提交。
+                try candidate.round.play(recovered.cards)
+                candidate.round.replayedPlays.insert(before.plays.count)
+                candidate.consumed[recovered.seat] = recovered.cards
+                if let shown = e.played[recovered.seat], !shown.isEmpty {
+                    try candidate.recoverNextLead(e, after: e)
+                }
+            } else if live, sent == nil, let previous {
+                if e.issue.isEmpty, !e.dragging, !e.managed, previous.played == e.played,
+                    previous.remaining == e.remaining
+                {
+                    candidate.round.resolveVisible(e)
+                }
+                try candidate.recoverNextLead(e, after: previous)
+                try candidate.recoverReply(e, after: previous)
+                if candidate.round == before { candidate.bridgeSingle(e, after: previous) }
             }
-        } else if live, sent == nil, let previous {
-            try candidate.recoverNextLead(e, after: previous)
-            try candidate.recoverReply(e, after: previous)
+            try candidate.advance(e, sent: sent)
+        } catch {
+            // 一帧中的旧动作和新动作有冲突时，先回滚事务，再尝试用两张一致的新画面重建。
+            guard live, sent == nil, let previous, before.phase == .play else { throw error }
+            candidate = self
+            guard candidate.resumeFromTable(e, previous: previous) else { throw error }
         }
-        try candidate.advance(e, sent: sent)
-        candidate.leadChecks = 0
         if live, sent == nil, let previous {
             if candidate.round.phase == .waiting {
-                candidate.followFromLead(e, previous: previous)
-            } else if candidate.round == before, before.phase == .play,
-                e.turn == .me, e.playing, e.offered.contains(.pass), !e.enabled.contains(.pass),
-                e.hand == previous.hand, e.bottom == before.bottom, e.bottom == previous.bottom,
-                e.remaining == previous.remaining, e.played.isEmpty, previous.played.isEmpty,
-                Pack.removing(e.hand, from: before.hand) != nil,
-                Seat.allCases.allSatisfy({ (e.remaining[$0] ?? 99) <= (before.remaining[$0] ?? -1) }),
-                [Seat.left, .right].contains(where: { e.remaining[$0] != before.remaining[$0] })
+                _ = candidate.resumeFromTable(e, previous: previous)
+            } else if candidate.round == before, before.phase == .play, e.turn == .me, e.playing,
+                e.hand == previous.hand, e.remaining == previous.remaining,
+                e.played == previous.played, e.bottom == previous.bottom,
+                e.remaining != before.remaining || before.next != .me
             {
-                // 多手点数都丢失时无法再精确补齐；四帧一致且桌面已清空，才把当前自由
-                // 领出作为新起点。保留之前的公开记录，同时停用依赖完整历史的自动操作。
-                candidate.leadChecks = leadChecks + 1
-                if candidate.leadChecks >= 3 { candidate.followFromLead(e, previous: previous) }
+                // 连续两帧的牌列、余量与本家操作行一致后即可恢复，倒计时闪烁不必重新计时。
+                _ = candidate.resumeFromTable(e, previous: previous)
             }
         }
         let after = candidate.round
@@ -308,26 +314,145 @@ struct RoundObserver {
         return true
     }
 
-    // 断开窗口后接入中盘，不再停在“等待开局”。两张新画面需同时证实自由领出、
-    // 完整底牌、本家手牌及三家余量。只从此处开始记牌，开局前缀未知时不触发自动点击。
-    private mutating func followFromLead(_ e: Evidence, previous: Evidence) {
-        guard e.hand == previous.hand, e.bottom == previous.bottom, e.bottom.count == 3,
-            e.remaining == previous.remaining, e.remaining[.me] == e.hand.count,
-            (1...16).contains(e.hand.count), Pack.valid(e.hand),
-            let left = e.remaining[.left], let right = e.remaining[.right],
-            (1...20).contains(left), (1...20).contains(right), left + right + e.hand.count < 50
+    // 倒计时已经轮到本家时，检查对手是否有一张牌完全落在采样间隙中。
+    // 只接受两帧同样的手牌、余量和跟牌目标，且只有一席少牌的情形。
+    // 对手连续领出时，先补齐轮次，再保留所有可能的单张，不把其中之一写成实读点数。
+    private mutating func bridgeSingle(_ e: Evidence, after previous: Evidence) {
+        guard round.phase == .play, round.segmentCounts == nil, !round.missingBottom,
+            e.remaining == previous.remaining, e.hand == previous.hand, e.hand == round.hand,
+            e.remaining[.me] == round.hand.count, e.enabled.contains(.pass),
+            e.played == previous.played, e.played[.me]?.isEmpty != false
         else { return }
         for f in [previous, e] {
-            guard f.issue.isEmpty, !f.managed, !f.dragging, !f.settlement, f.turn == .me,
-                f.rowEnabled, f.offered.contains(.play), !f.enabled.contains(.pass),
-                f.played.values.allSatisfy({ $0.isEmpty }), !f.bidding, !f.doubling
+            guard f.issue.isEmpty, !f.settlement, !f.managed, !f.dragging, f.playing, f.rowEnabled,
+                f.turn == .me, !f.doubling, !f.bidding,
+                f.bottom.isEmpty || f.bottom == round.bottom,
+                f.landlord == nil || f.landlord == round.landlord
             else { return }
         }
-        let saved = round.history
-        round = RoundState(initial: e.hand, mode: "segment", bottom: e.bottom, segmentCounts: e.remaining)
-        round.savedHistory = Array(saved.suffix(162))
-        leadChecks = 0
-        consumed.removeAll()
+        for seat in [Seat.left, .right] {
+            let other: Seat = seat == .left ? .right : .left
+            guard let n = e.remaining[seat], let original = round.remaining[seat], n > 0,
+                e.remaining[other] == round.remaining[other], e.played[seat] != [],
+                original - n == 1 + (e.played[seat]?.count ?? 0)
+            else { continue }
+            var restored = round
+            let visible = e.played[seat] ?? []
+            if let row = e.played[other], !row.isEmpty, consumed[other] != row {
+                guard let last = restored.plays.lastIndex(where: { !$0.isEmpty }),
+                    restored.leadSeat?.next(last) == other, restored.plays[last] == row
+                else { continue }
+            }
+            do {
+                // 如果对方是刚刚领过牌的一家，另两家没有减牌，说明它已经重新拿到牌权。
+                for _ in 0..<2 where restored.next != seat {
+                    restored.inferredPasses.insert(restored.plays.count)
+                    try restored.play([])
+                }
+                guard restored.next == seat else { continue }
+                try restored.missedSingle()
+                if !visible.isEmpty {
+                    for _ in 0..<2 {
+                        restored.inferredPasses.insert(restored.plays.count)
+                        try restored.play([])
+                    }
+                    try restored.play(visible)
+                }
+                if restored.next == .left && e.played[.left]?.isEmpty != false {
+                    if e.played[.left] == nil { restored.inferredPasses.insert(restored.plays.count) }
+                    try restored.play([])
+                }
+                guard restored.next == .me, restored.remaining == e.remaining, restored.hand == e.hand,
+                    !restored.rival.isEmpty
+                else { continue }
+                round = restored
+                consumed = e.played
+                return
+            } catch { continue }
+        }
+    }
+
+    // 先尝试精确补牌。多手缺失时保留确定的地主、已出点数和每家实际余量，
+    // 将当前可见的领出或跟牌作为短历史重放。任何估计的点数都不写回已确认的牌史。
+    private mutating func resumeFromTable(_ e: Evidence, previous: Evidence) -> Bool {
+        let attached = round.phase == .play
+        guard e.hand == previous.hand, e.remaining == previous.remaining, e.remaining[.me] == e.hand.count,
+            e.played == previous.played, e.bottom == previous.bottom,
+            e.enabled.contains(.pass) == previous.enabled.contains(.pass),
+            (1...20).contains(e.hand.count), Pack.valid(e.hand),
+            let left = e.remaining[.left], let right = e.remaining[.right],
+            (1...20).contains(left), (1...20).contains(right)
+        else { return false }
+        for f in [previous, e] {
+            guard f.issue.isEmpty, !f.managed, !f.dragging, !f.settlement, f.turn == .me,
+                f.rowEnabled, f.offered.contains(.play), f.offered.contains(.pass),
+                !f.bidding, !f.doubling
+            else { return false }
+        }
+        let bottom = e.bottom.isEmpty && attached ? round.bottom : e.bottom
+        guard bottom.count == 3, !attached || round.bottom.isEmpty || bottom == round.bottom else {
+            return false
+        }
+        if attached {
+            guard Pack.removing(e.hand, from: round.hand) != nil,
+                Seat.allCases.allSatisfy({ (e.remaining[$0] ?? 99) <= (round.remaining[$0] ?? -1) }),
+                e.remaining != round.remaining,
+                e.landlord == nil || round.landlord == nil || e.landlord == round.landlord
+            else { return false }
+        } else {
+            guard e.hand.count <= 16, left + right + e.hand.count < 50 else { return false }
+        }
+        var counts = e.remaining
+        var leader = Seat.me
+        var suffix = [[String]]()
+        if e.enabled.contains(.pass) {
+            if let row = e.played[.left], !row.isEmpty {
+                leader = .left
+                suffix = [row]
+            } else if let row = e.played[.right], !row.isEmpty,
+                e.played[.left] == [] || (attached && left == round.remaining[.left])
+            {
+                leader = .right
+                suffix = [row, []]
+            } else {
+                return false
+            }
+            guard let row = suffix.first, PlayRules.legal(row, beating: []) else { return false }
+            counts[leader, default: 0] += row.count
+            // 领出牌若已记过，不能把残留在桌面的同一手再加进新快照。
+            if attached, let prior = round.remaining[leader], counts[leader, default: 0] > prior {
+                return false
+            }
+        } else if e.played.values.contains(where: { !$0.isEmpty }) {
+            return false
+        }
+        let owner = round.landlord ?? e.landlord
+        var spent = round.snapshot?.spent ?? Array(repeating: [String](), count: 3)
+        if attached {
+            for seat in Seat.allCases {
+                spent[seat.rawValue] += round.played(seat).filter { $0 != "?" }
+            }
+            spent[0] += Pack.removing(e.hand, from: round.hand) ?? []
+        }
+        let start = Seat.allCases.map { counts[$0] ?? 0 }
+        let possibleOwners = owner.map { [$0] } ?? Seat.allCases
+        guard
+            possibleOwners.contains(where: { lord in
+                Seat.allCases.allSatisfy { seat in
+                    start[seat.rawValue] + spent[seat.rawValue].count <= (seat == lord ? 20 : 17)
+                }
+            }), Pack.valid(e.hand + spent.flatMap { $0 } + suffix.flatMap { $0 })
+        else { return false }
+        let snapshot = ResumeSnapshot(
+            counts: start, leader: leader.rawValue, landlord: owner?.rawValue, spent: spent)
+        var next = RoundState(
+            initial: e.hand, mode: "snapshot", bottom: bottom, segmentCounts: counts, snapshot: snapshot)
+        next.savedHistory = Array(round.history.suffix(162))
+        do { for move in suffix { try next.play(move) } } catch { return false }
+        guard next.next == .me, next.remaining == e.remaining, next.hand == e.hand else { return false }
+        round = next
+        consumed = e.played
+        return true
     }
 
     // 同一席在两次识别之间再次领出时，倒计时可能已经回到原来的下家。
@@ -404,7 +529,7 @@ struct RoundObserver {
                 guard frame.remaining[seat] == round.remaining[seat] else { return }
                 if let shown = frame.played[seat], !shown.isEmpty, shown != consumed[seat] {
                     guard let last = round.plays.lastIndex(where: { !$0.isEmpty }),
-                        round.landlord?.next(last) == seat,
+                        round.leadSeat?.next(last) == seat,
                         shown == round.plays[last]
                     else { return }
                 }
@@ -537,6 +662,12 @@ struct RoundObserver {
         }
         // 取底动画可能先更新手牌，再翻出三张底牌。二者都出现时必须逐张相符。
         if round.phase == .reveal {
+            // 取底动画有时先亮底牌，手牌仍为起始的 17 张，不能把三张底牌当作刚出掉的牌。
+            if round.landlord == .me && e.hand == round.initial && !e.playing && !e.doubling
+                && !e.coveredDouble && e.remaining[.me] == 17 && e.played[.me] == nil
+            {
+                return
+            }
             if e.coveredDouble && e.bottom.isEmpty && e.hand == round.initial {
                 round.blindOffer = true
                 return
@@ -613,9 +744,8 @@ struct RoundObserver {
         if !e.issue.isEmpty { return e.issue }
         if round.phase == .end { return "本局结束，等待新一轮叫分" }
         if e.dragging { return "检测到手动拖选，松开后继续" }
-        if e.managed { return "游戏正在托管，继续记牌；取消托管后恢复操作" }
-        if round.phase == .waiting { return "正在确认牌局，检测到自由领出后会自动接续记牌" }
-        if round.segmentCounts != nil { return "从本次领出继续记牌 · 缺少前序牌史，下一局恢复 Max" }
+        if e.managed { return "客户端托管中，仍在记牌" }
+        if round.phase == .waiting { return "等待清晰的手牌、余量和本家操作按钮" }
         if round.phase == .reveal {
             if e.coveredDouble && round.blindOffer && round.hand == e.hand { return nil }
             if e.playing || !e.played.isEmpty {
@@ -625,7 +755,8 @@ struct RoundObserver {
             return "等待翻开三张底牌"
         }
         guard e.hand == round.hand else {
-            return "手牌读到 \(e.hand.count) 张，记录 \(round.hand.count) 张；请检查是否在拖牌"
+            if e.hand.count == round.hand.count { return "手牌点数有变化，正在复核" }
+            return "手牌 \(round.hand.count) → \(e.hand.count) 张，正在核对本家出牌"
         }
         if !e.bottom.isEmpty && !round.bottom.isEmpty && e.bottom != round.bottom { return "底牌与记录不一致" }
         // 多席余量同时变化时按行牌顺序指出第一个缺口，避免字典遍历顺序导致提示来回切换。
@@ -641,7 +772,7 @@ struct RoundObserver {
             return s.label + "余量变化，正在等待牌面和轮次同步"
         }
         guard round.next == .me else {
-            if e.myControls { return "轮次与按钮不符，可能漏记了动作" }
+            if e.myControls { return "已看到本家按钮，正在核对上一手" }
             return "等待" + (round.next?.label ?? "其他玩家") + "行动"
         }
         if let turn = e.turn, turn != .me { return "等待本家倒计时" }
@@ -653,7 +784,7 @@ struct RoundObserver {
         case .play:
             guard e.playing && (e.rowEnabled || !e.enabled.isEmpty) else { return "等待本家出牌按钮" }
             if e.offered.contains(.pass) && round.rival.isEmpty && e.enabled.contains(.pass) {
-                return "跟牌目标缺失，请检查上一手"
+                return "已看到跟牌按钮，等待读清对手出牌"
             }
         default: return "等待牌局"
         }

@@ -88,6 +88,14 @@ struct Scene {
         var table = TableReader.read(
             frame, hand: hand, buttons: buttons, regions: regions, custom: custom,
             knownHand: knownHand)
+        // 最后一手的胜利动画有时降到手牌区，不能把相同的点数框同时算作已出和仍持有。
+        if buttons.settlement || table.remaining[.me] == 0, let winning = table.played[.me], !winning.isEmpty,
+            Pack.ordered(winning.map(\.rank)) == Pack.ordered(knownHand), hand.count == winning.count,
+            zip(hand, winning).allSatisfy({ $0.rank == $1.rank && $0.box.intersects($1.box) })
+        {
+            hand = []
+            table.remaining[.me] = 0
+        }
         hand = RankReader.reconcileJokers(hand, known: knownHand, table: table)
         if hand.contains(where: \.verifiedJoker) { table.remaining[.me] = hand.count }
         var facts = Evidence(hand: hand, table: table, buttons: buttons)
@@ -225,7 +233,7 @@ struct ConfirmedAction {
                 return .stop("加倍与轮次不匹配")
             }
         case .play, .pass:
-            guard state.phase == .play, PlayRules.legal(cards, beating: state.rival),
+            guard state.phase == .play, state.safePlay(cards),
                 Pack.removing(cards, from: e.hand) != nil
             else { return .stop("出牌动作未通过规则校验") }
             if cmd == .play {
