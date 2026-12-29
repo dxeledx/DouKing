@@ -145,7 +145,8 @@ enum TableReader {
     private static let key: [Seat: String] = [.left: "left", .right: "right", .me: "me"]
 
     static func read(
-        _ image: CGImage, hand: [RankHit], buttons: Buttons, regions: [String: CGRect], custom: [Glyph]
+        _ image: CGImage, hand: [RankHit], buttons: Buttons, regions: [String: CGRect], custom: [Glyph],
+        knownHand: [String] = []
     ) -> TableRead {
         var result = TableRead()
         guard let px = TablePixels(image) else { return result }
@@ -159,6 +160,30 @@ enum TableReader {
         )
         .filter { $0.ratio >= 0.54 }
         let paper = shapes.filter { $0.density >= 0.50 }
+        // 小窗中的斜角胜利标记可能盖住牌边或无法被文字识别。仅当上一手确实只剩一张、
+        // 当前手牌区已空、中央牌框左上角重新读到同一点数时，才认作本家出完。
+        if hand.isEmpty, knownHand.count == 1, buttons.offered.isEmpty, buttons.targets.isEmpty,
+            regions["me"] == nil
+        {
+            let middle = shapes.filter { shape in
+                let box = px.norm(shape.rect)
+                return abs(box.midX - 0.5) < 0.065 && (0.47...0.70).contains(box.midY)
+                    && (0.12...0.27).contains(box.height) && (0.56...0.82).contains(shape.ratio)
+                    && shape.density > 0.42
+            }
+            if middle.count == 1 {
+                let rect = middle[0].rect
+                let box = CGRect(
+                    x: rect.minX + 1, y: rect.minY + 1, width: rect.height * 0.276, height: rect.height * 0.37)
+                let possible = RankReader.read(image, region: px.norm(box), custom: custom)
+                if possible.count == 1, let rank = possible.first, rank.rank == knownHand[0],
+                    rank.score >= 0.74,
+                    rank.box.height * px.h > rect.height * 0.15
+                {
+                    result.played[.me] = possible
+                }
+            }
+        }
         if buttons.settlement {
             // 对家出完时，胜利角标会贴在最后一手的右上角。先核对头像余量为零，
             // 再读同一张牌的点数，不能把仍留在另一侧的上一手归给赢家。
@@ -225,11 +250,15 @@ enum TableReader {
         if !buttons.bids.isEmpty && result.bottom.isEmpty && hand.count == 17 && buttons.offered.isEmpty {
             result.played = [:]
         } else {
-            result.played = table(
+            let rows = table(
                 image, px, blobs: shapes, regions: regions, hand: hand, buttons: buttons, custom: custom)
+            result.played.merge(rows) { exact, _ in exact }
         }
         result.turn = turn(px, buttons: buttons)
-        for (side, n) in countPair(px, buttons: buttons) { result.remaining[side] = n }
+        for (side, n) in countPair(px, buttons: buttons) {
+            // 对手余量为零还需同一席有合法出牌，记牌器会再核对该手是否正好清空。
+            if n > 0 || result.played[side]?.isEmpty == false { result.remaining[side] = n }
+        }
         result.landlord = identifyLandlord(result, words: buttons.words)
         return result
     }
@@ -712,11 +741,11 @@ enum TableReader {
                 let hit = Glyph(r) { px.digits[$1 * px.width + $0] > 0 }.match(learned: Glyph.numerals)
                 let slim = i == 0 && r.width < r.height * 0.46
                 let digit = slim ? 1 : Int(hit.0) ?? 99
-                if i == 0 && digit == 0 && (!buttons.settlement || group.count > 1) { confidence = 0 }
+                if i == 0 && digit == 0 && group.count > 1 { confidence = 0 }
                 value = value * 10 + digit
                 confidence = min(confidence, hit.1)
             }
-            if confidence >= 0.72 && ((1...20).contains(value) || (buttons.settlement && value == 0)) {
+            if confidence >= 0.72 && (0...20).contains(value) {
                 let box = group.reduce(CGRect.null) { $0.union($1) }
                 readings.append(CounterHit(value: value, box: px.norm(box), score: confidence))
             }

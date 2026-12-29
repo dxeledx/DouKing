@@ -85,7 +85,9 @@ struct Scene {
                 dragging = true
             }
         }
-        var table = TableReader.read(frame, hand: hand, buttons: buttons, regions: regions, custom: custom)
+        var table = TableReader.read(
+            frame, hand: hand, buttons: buttons, regions: regions, custom: custom,
+            knownHand: knownHand)
         hand = RankReader.reconcileJokers(hand, known: knownHand, table: table)
         if hand.contains(where: \.verifiedJoker) { table.remaining[.me] = hand.count }
         var facts = Evidence(hand: hand, table: table, buttons: buttons)

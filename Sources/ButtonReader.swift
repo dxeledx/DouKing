@@ -97,7 +97,10 @@ enum ButtonReader {
             ].contains(value) {
                 return true
             }
-            if word.box.height >= 0.04, value.first == "+" || value.first == "-",
+            // 缩放后的黑桃花色和牌面数字会被 OCR 合并成“+6”“+9”。底部手牌区的
+            // 文字不能作为三家结算分数，低置信度的符号也不参与投票。
+            if word.score >= 0.5, word.box.midY < 0.72, word.box.height >= 0.04,
+                value.first == "+" || value.first == "-",
                 Int(value.dropFirst()) != nil
             {
                 scoreLabels += 1

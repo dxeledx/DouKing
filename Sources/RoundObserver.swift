@@ -238,7 +238,7 @@ struct RoundObserver {
         if live, !e.settlement, !e.dragging, !e.myControls, before.phase == .play,
             let visible = e.played[.me], !visible.isEmpty, !e.hand.isEmpty,
             let diff = Pack.removing(e.hand, from: before.hand), visible.count < diff.count,
-            Pack.removing(visible, from: diff) != nil, PlayRules.legal(diff, beating: []),
+            Pack.removing(visible, from: diff) != nil,
             previous?.hand != e.hand
         {
             return false
