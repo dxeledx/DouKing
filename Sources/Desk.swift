@@ -420,10 +420,14 @@ final class Desk: ObservableObject {
     }
 
     private func restoredDetail(_ request: MoveRequest) -> String? {
+        guard request.snapshot != nil || request.alternatives != nil else { return nil }
         let next = automatic ? "继续自动操作" : "仅建议"
-        if request.snapshot != nil { return "已按当前局面恢复 · 前序估计 · " + next }
-        if request.alternatives != nil { return "已续接 · 有未知点数，按候选牌史决策 · " + next }
-        return nil
+        let basis = request.snapshot != nil ? "已按当前牌面恢复" : "已续接 · 点数未明"
+        if let reply = action?.reply, let votes = reply.votes, let total = reply.scenarios {
+            if votes == 0 { return "无法确认能压住，选择不出 · " + next }
+            return "\(basis) · \(total) 组估计中 \(votes) 组支持 · " + next
+        }
+        return basis + " · " + next
     }
 
     private func decide(_ request: MoveRequest) {
@@ -432,7 +436,13 @@ final class Desk: ObservableObject {
         key = request
         let token = modelSerial
         sampler?.request(request, token: token)
-        show("Max 正在重放公开记录并搜索…")
+        if let resume = request.snapshot {
+            show(resume.landlord == nil ? "已对齐三家余量，正在比较可能的地主座位" : "已对齐三家余量，正在按当前牌面决策")
+        } else if request.alternatives != nil {
+            show("已续接本轮，正在核对不同牌史下的可出牌")
+        } else {
+            show("Max 正在重放公开记录并搜索…")
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let reply = MaxEngine.shared.run(request)
             DispatchQueue.main.async { [weak self] in

@@ -58,6 +58,8 @@ struct MoveReply: Codable {
     var cards: [String]?
     var text: String
     var consensus: Bool?
+    var votes: Int?
+    var scenarios: Int?
     var command: Command? {
         guard ok else { return nil }
         switch kind {

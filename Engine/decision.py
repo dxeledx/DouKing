@@ -7,7 +7,6 @@ import json
 import os
 import random
 import sys
-import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -381,13 +380,17 @@ def common_plays(hand, targets):
 
 def recovered_choice(player, positions, legal):
     """历史有缺口时用 Max 对多组可能局面表决。只返回在全部当前目标下都合法的动作。"""
+    # 候选顺序由公开信息固定。按耗时截断会令慢机器只算第一种地主身份，
+    # 同一个局面可能得到完全不同的建议。最多三组，重复的快照只算一票。
+    distinct = []
+    for pos in positions:
+        if pos not in distinct:
+            distinct.append(pos)
     votes = Counter()
     checked = False
-    start = time.monotonic()
-    for pos in positions:
-        # 完整搜索可能耗时数秒。已有可用答案后，不为额外采样耗尽出牌倒计时。
-        if votes and time.monotonic() - start > 1.4:
-            break
+    examined = 0
+    for pos in distinct:
+        examined += 1
         try:
             result = suggest(player, pos)
         except InconsistentSearch:
@@ -396,8 +399,11 @@ def recovered_choice(player, positions, legal):
         move = tuple(sorted(RANKS[rank] for rank in result[2]))
         if result[0] == "play" and move in legal:
             votes[move] += 1
-            if votes[move] == 2:
-                break
+            # 已知地主时，三组里的两票已决定结果，省去一次完整搜索。不同地主
+            # 代表不同的队友关系，仍逐一评估。合法动作交集始终覆盖所有跟牌目标。
+            if votes[move] * 2 > len(distinct) and examined < len(distinct):
+                if all(candidate.seat == pos.seat for candidate in distinct):
+                    break
     if not checked:
         raise InconsistentSearch("候选搜索有分歧，等待下一帧重试")
     if votes:
@@ -409,7 +415,9 @@ def recovered_choice(player, positions, legal):
         raise Unavailable("尚未找到能核实的出牌")
     ranks = [LABELS[v] for v in reversed(move)]
     text = "出牌 " + " ".join(ranks) if ranks else "不出"
-    return dict(ok=True, kind="play", value=0, cards=ranks, text=text, consensus=len(votes) == 1)
+    # 合法交集兜底的不出也会记录真实票数，避免把它标成模型一致同意。
+    return dict(ok=True, kind="play", value=0, cards=ranks, text=text, consensus=votes[move] == len(distinct),
+                votes=votes[move], scenarios=examined)
 
 
 def uncertain_play(player, data):
