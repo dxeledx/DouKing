@@ -1,0 +1,106 @@
+import Foundation
+
+// 模型仅收到点数和动作序列。串行 JSON 通道复用三个 Max 权重，重放请求不共享某局的隐状态。
+final class MaxEngine {
+    static let shared = MaxEngine()
+    private let queue = DispatchQueue(label: "local.douking.max", qos: .userInitiated)
+    private var worker: Process?
+    private var input: FileHandle?
+    private var output: FileHandle?
+    private var serial = 0
+    private var root: URL?
+
+    private func close() {
+        try? input?.close()
+        try? output?.close()
+        if let worker, worker.isRunning { worker.terminate() }
+        worker = nil
+        input = nil
+        output = nil
+    }
+
+    func shutdown() { queue.async { self.close() } }
+
+    func warmup() {
+        DispatchQueue.global(qos: .utility).async {
+            _ = self.run(
+                MoveRequest(mode: "warmup", seat: 0, hand: [], bottom: [], bids: [], doubles: [], plays: []))
+        }
+    }
+
+    private func start(_ folder: URL) throws {
+        if worker?.isRunning == true, folder == root { return }
+        close()
+        // 正式 App 仅使用签名包内的解释器和模型。命令行开发版本可直接从源码目录启动。
+        let bundled = Bundle.main.bundleURL.pathExtension == "app"
+        let base = bundled ? Bundle.main.bundleURL.appendingPathComponent("Contents/Resources") : folder
+        let engine = base.appendingPathComponent("Engine")
+        let runtime = base.appendingPathComponent("Runtime")
+        let script = engine.appendingPathComponent("decision.py")
+        let python =
+            (bundled
+            ? [runtime.appendingPathComponent("bin/python3.12")]
+            : [
+                folder.appendingPathComponent(".venv/bin/python"),
+                folder.deletingLastPathComponent().appendingPathComponent("AutoDou/.venv/bin/python"),
+            ]).first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        guard let python, FileManager.default.fileExists(atPath: script.path) else {
+            throw RoundError("请保留 Engine 目录及 Python 3.12 环境")
+        }
+        let process = Process()
+        let reader = Pipe()
+        let writer = Pipe()
+        process.executableURL = python
+        process.currentDirectoryURL = engine
+        process.arguments =
+            bundled
+            ? ["-I", "-B", "-S", "-u", "-X", "utf8", runtime.appendingPathComponent("launch.py").path]
+            : ["-B", "-s", "-u", script.path]
+        process.environment = [
+            "PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory(), "PYTHONUTF8": "1",
+            "OMP_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1", "RAYON_NUM_THREADS": "4",
+            "TORCH_FORCE_WEIGHTS_ONLY_LOAD": "1",
+        ]
+        process.standardInput = reader
+        process.standardOutput = writer
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        root = folder
+        input = reader.fileHandleForWriting
+        output = writer.fileHandleForReading
+        worker = process
+    }
+
+    func run(_ request: MoveRequest, root: URL = Bundle.main.bundleURL.deletingLastPathComponent()) -> MoveReply
+    {
+        queue.sync {
+            do {
+                try self.start(root)
+                guard let worker, let input, let output else { throw RoundError("Max 未启动") }
+                serial += 1
+                var item = request
+                item.id = serial
+                // 计时器只属于本次请求，不能在下一回合终止仍在服务的进程。
+                let timeout = DispatchSource.makeTimerSource(queue: .global())
+                timeout.schedule(deadline: .now() + 35)
+                timeout.setEventHandler { if worker.isRunning { worker.terminate() } }
+                timeout.resume()
+                defer { timeout.cancel() }
+                try input.write(contentsOf: JSONEncoder().encode(item) + Data([10]))
+                var line = Data()
+                while line.last != 10 {
+                    guard let part = try output.read(upToCount: 1), !part.isEmpty, line.count < 65536 else {
+                        throw RoundError("Max 超时或进程退出，未发出动作")
+                    }
+                    line.append(part)
+                }
+                let result = try JSONDecoder().decode(MoveReply.self, from: line)
+                guard result.id == serial else { throw RoundError("模型返回的回合编号不匹配") }
+                return result
+            } catch {
+                close()
+                return MoveReply(ok: false, text: (error as? RoundError)?.message ?? "HyperDou-Max 调用失败")
+            }
+        }
+    }
+}

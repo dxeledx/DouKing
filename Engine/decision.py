@@ -1,0 +1,378 @@
+"""DouKing 本机决策进程。每行接收一份完整的已确认牌局，输出一行 JSON。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+RANKS = dict(zip("3 4 5 6 7 8 9 10 J Q K A 2 小王 大王".split(), [*range(3, 15), 17, 20, 30]))
+LABELS = {v: k for k, v in RANKS.items()}
+DECK = Counter({v: 4 if v < 20 else 1 for v in LABELS})
+WEIGHTS = {
+    "hyperdou_net_v1.0_bf16.pt": "1d83b2e712c660ac5bacb5602fb879327f90e38f343d007ed433382817e7a672",
+    "yomi_ftt_v1.0.pt": "905db1a8ef48b16fa4822749e3807861d88f6261731b51a32ba5b24fd9d57315",
+    "search_value_v1.0.pt": "df3031a1d7da58edae4a31d4ae4f9c04bc14557e4484bc246d442a54449fc3e5",
+}
+PHASES = ("bidding", "doubling", "playing")
+
+
+class Unavailable(Exception):
+    """保留牌局和识别结果，待用户确认后再重新决策。"""
+
+
+def load_player():
+    # 上游允许省略搜索权重。连线模式要求三个文件完整，不接受悄悄关闭搜索。
+    root = Path(__file__).resolve().parent / "weights"
+    for name, expected in WEIGHTS.items():
+        path = root / name
+        if not path.is_file():
+            raise Unavailable(f"缺少 HyperDou-Max 权重 {name}")
+        with path.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != expected:
+                raise Unavailable(f"权重校验失败 {name}")
+    os.environ["TORCH_FORCE_WEIGHTS_ONLY_LOAD"] = "1"
+    os.environ.pop("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", None)
+    os.environ.setdefault("RAYON_NUM_THREADS", "4")
+    import torch
+    from hyperdou.max_player import HyperDouMaxPlayer
+
+    torch.set_num_threads(1)
+    player = HyperDouMaxPlayer(*(root / name for name in WEIGHTS), device="cpu", objective="adp")
+    a = player.adapter
+    if a.yomi is None or a.post_value is None or a.open_value is None or not a.enable_midgame_dag:
+        raise Unavailable("HyperDou-Max 搜索组件未就绪")
+    return player
+
+
+def cards(values, name, *, allow_pass=False):
+    if not isinstance(values, list) or len(values) > 20 or (not values and not allow_pass):
+        raise Unavailable(f"{name}张数无效")
+    if not all(isinstance(x, str) and x in RANKS for x in values):
+        raise Unavailable(f"{name}含未确认的牌面")
+    counts = Counter(RANKS[x] for x in values)
+    if counts - DECK:
+        raise Unavailable(f"{name}同点数牌过多")
+    return counts
+
+
+def numbers(values, hi, name):
+    if not isinstance(values, list) or len(values) > 3 or not all(
+        type(x) is int and 0 <= x <= hi for x in values
+    ):
+        raise Unavailable(f"{name}记录无效")
+    return values
+
+
+@dataclass
+class Position:
+    mode: str
+    seat: int
+    hand: Counter
+    remaining: list[int]
+    bottom: Counter
+    known: list[Counter]
+    history: list[tuple[int, int, list[int]]]
+    phase: int
+
+    def deal(self, reverse: bool):
+        # 只给两位玩家分配未见牌。底牌未揭晓时，最后三张同样参与置换。
+        unused = DECK - self.bottom - sum(self.known, Counter())
+        pool = sorted(unused.elements(), reverse=reverse)
+        hands = []
+        for fixed in self.known:
+            need = 17 - fixed.total()
+            hands.append(sorted([*fixed.elements(), *pool[:need]]))
+            del pool[:need]
+        return (*hands, sorted(self.bottom.elements()) if self.bottom else pool)
+
+
+def parse(data: dict) -> Position:
+    mode = data.get("mode")
+    # 离线起手面板只提交 17 张叫分或 20 张地主首出，不能用此入口隐去中盘历史。
+    legacy = mode in ("bid", "lead")
+    if mode not in ("pure", "full", "bid123", "bid", "lead"):
+        raise Unavailable("未知的三人斗地主规则")
+    bids = numbers(data.get("bids"), 3, "叫分")
+    doubles = numbers(data.get("doubles", [] if legacy else None), 1, "加倍")
+    plays = data.get("plays", [] if legacy else None)
+    if not isinstance(plays, list) or len(plays) > 162:
+        raise Unavailable("出牌记录无效")
+    if legacy:
+        if doubles or plays or (mode == "bid" and (len(bids) == 3 or 3 in bids)):
+            raise Unavailable("当前不是起手阶段")
+        mode = "bid123" if mode == "bid" else "pure"
+    seat = data.get("seat", len(bids) if legacy else None)
+    if type(seat) is not int or seat not in range(3):
+        raise Unavailable("请核对本家座位")
+    hand = cards(data.get("hand"), "本家手牌")
+    bottom = cards(data.get("bottom"), "底牌", allow_pass=True)
+    if mode == "pure" and bids:
+        raise Unavailable("固定地主模式不接收叫分记录")
+    if mode != "full" and doubles:
+        raise Unavailable("当前模式没有加倍阶段")
+
+    # 座位编号始终按叫分先后排列，不随地主归属改变。三个阶段使用独立的轮次顺序。
+    history = []
+    highest = 0
+    for i, bid in enumerate(bids):
+        if highest == 3 or (bid and bid <= highest):
+            raise Unavailable("叫分记录不是有效的递增序列")
+        history.append((0, i, [bid]))
+        highest = max(highest, bid)
+    identified = mode == "pure" or highest == 3 or len(bids) == 3
+    remaining = [17, 17, 17]
+    known = [Counter(), Counter(), Counter()]
+    if not identified:
+        if bottom or doubles or plays:
+            raise Unavailable("叫分尚未完成，不能使用底牌、加倍或出牌记录")
+        landlord, phase, actor = None, 0, len(bids)
+    else:
+        if mode != "pure" and highest == 0:
+            raise Unavailable("三家都不叫，本局已流局")
+        if bottom.total() != 3:
+            raise Unavailable("请确认三张公开底牌")
+        landlord = 0 if mode == "pure" else bids.index(highest)
+        remaining[landlord] += 3
+        # 两名农民均不加倍时，地主不会反加倍。两个相同的 0 是两条独立记录。
+        steps = (2 if doubles[:2] == [0, 0] else 3) if mode == "full" else 0
+        if len(doubles) > steps or (len(doubles) < steps and plays):
+            raise Unavailable("加倍记录与出牌阶段不一致")
+        for i, double in enumerate(doubles):
+            history.append((1, (landlord + i + 1) % 3, [double]))
+        if len(doubles) < steps:
+            phase, actor = 1, (landlord + len(doubles) + 1) % 3
+        else:
+            phase, actor = 2, landlord
+        for i, values in enumerate(plays):
+            move = cards(values, f"第 {i + 1} 手", allow_pass=True)
+            remaining[actor] -= move.total()
+            if remaining[actor] <= 0:
+                raise Unavailable("已有玩家出完或超出余牌，请检查是否切换新局")
+            known[actor] += move
+            history.append((2, actor, sorted(move.elements())))
+            actor = (actor + 1) % 3
+    if actor != seat:
+        raise Unavailable("轮次未到本家，请检查是否漏记了出牌或不出")
+    if remaining[seat] != hand.total():
+        raise Unavailable(f"本家应剩 {remaining[seat]} 张，实际识别 {hand.total()} 张")
+    if "remaining" in data and numbers(data["remaining"], 20, "各家余量") != remaining:
+        raise Unavailable("牌桌余量与出牌记录不符")
+
+    # 还原拿底牌之前的 17 张。地主已打出的同点数牌优先抵扣公开底牌，
+    # 尚未打出的底牌保留给地主，不能让其他人分到这几张牌。
+    known[seat] += hand
+    if landlord is not None:
+        if landlord == seat and bottom - known[seat]:
+            raise Unavailable("地主起手牌未包含全部底牌")
+        known[landlord] -= bottom
+    if any(k.total() > 17 for k in known) or sum(known, bottom) - DECK:
+        raise Unavailable("手牌、底牌与已出牌冲突，无法还原整副牌")
+    return Position(mode, seat, hand, remaining, bottom, known, history, phase)
+
+
+def observe(player, seat, phase):
+    rules = player.adapter.rs_env
+    if player.env.done or rules.is_over:
+        raise Unavailable("规则引擎判定本局已结束")
+    obs, glob, mask, _, role, current = player.env.observe()
+    # 微步网络将领出记为 2、跟牌记为 3，规则引擎的两者都属于出牌阶段。
+    stage = 2 if glob[1] == 3 else glob[1]
+    if current != seat or rules.acting_seat != seat or stage != phase or rules.phase != PHASES[phase]:
+        raise Unavailable("模型阶段与牌局记录不一致")
+    # 局号只是重置 KV 缓存的标识，不属于牌桌可见输入。
+    return obs, glob, mask, role
+
+
+def evaluate(player, pos, deal):
+    player.reset(*deal, mode=pos.mode)
+    rules = player.adapter.rs_env
+    visible = []
+    for i, (phase, actor, action) in enumerate(pos.history):
+        # 每步交给 Rust 规则环境检查合法动作；仅本人已发生的动作进入本人时序记忆。
+        state = observe(player, actor, phase)
+        try:
+            if actor == pos.seat:
+                visible.append(state)
+                player.sync_own_action(action)
+            else:
+                player.sync_external_action(action)
+        except ValueError as exc:
+            raise Unavailable(f"第 {i + 1} 个动作非法，请核对牌局历史") from exc
+    visible.append(observe(player, pos.seat, pos.phase))
+    hands = rules.seat_hands()
+    if list(map(len, hands)) != pos.remaining or Counter(hands[pos.seat]) != pos.hand:
+        raise Unavailable("引擎重放后的手牌或各家余量不一致")
+    if visible[-1][0][::8] != bytes(pos.hand[rank] for rank in LABELS):
+        raise Unavailable("网络输入与本家手牌不一致")
+    legal = rules.legal_actions()
+    move = sorted(player.act())
+    if move not in legal:
+        raise Unavailable("模型没有返回当前局面的合法动作")
+    return visible, move
+
+
+def suggest(player, pos):
+    # 每次按已确认记录从头重放，重复收到同一帧不会额外推进局面。
+    # 两种符合已知事实的暗牌填法都要得到相同的本家输入与决策。
+    deal = pos.deal(False)
+    visible, move = evaluate(player, pos, deal)
+    alternate = pos.deal(True)
+    if alternate != deal and (visible, move) != evaluate(player, pos, alternate):
+        raise Unavailable("未见牌分配影响本家决策，请暂停并重新核对")
+    if pos.phase == 0:
+        return "bid", move[0], [], f"叫 {move[0]} 分" if move[0] else "不叫"
+    if pos.phase == 1:
+        return "double", move[0], [], "加倍" if move[0] else "不加倍"
+    ranks = [LABELS[v] for v in reversed(move)]
+    first = not any(phase == 2 for phase, _, _ in pos.history)
+    text = ("首出 " if first else "出牌 ") + " ".join(ranks) if ranks else "不出"
+    return "play", 0, ranks, text
+
+
+def covered_double(player, data):
+    """小程序在亮底前只给数秒加倍时间；只按当时能看到的 17 张和叫分历史做估计。"""
+    bids = numbers(data.get("bids"), 3, "叫分")
+    seat = data.get("seat")
+    hand = cards(data.get("hand"), "本家手牌")
+    if type(seat) is not int or seat not in range(3) or hand.total() != 17:
+        raise Unavailable("亮底前需要完整的 17 张手牌和座位")
+    if any(data.get(key) != [] for key in ("bottom", "doubles", "plays")):
+        raise Unavailable("亮底前不能传入底牌、加倍或出牌结果")
+    highest = 0
+    for b in bids:
+        if highest == 3 or (b and b <= highest):
+            raise Unavailable("叫分序列不合法")
+        highest = max(highest, b)
+    if not highest or (len(bids) < 3 and highest != 3):
+        raise Unavailable("还没有定地主")
+    landlord = bids.index(highest)
+    # Max 的标准加倍模型会看已翻底牌和前序加倍。这里对不同底牌及所有
+    # 合法前序分别求决策，不把任何一次模拟当成这局的真实动作或补入后续历史。
+    order = (seat - landlord - 1) % 3
+    prefixes = (((),), ((0,), (1,)), ((0, 1), (1, 0), (1, 1)))[order]
+    own = sorted(hand.elements())
+    unknown = sorted((DECK - hand).elements())
+    rng = random.Random(bytes([seat, *own, *bids]))
+    votes = [0] * len(prefixes)
+    trials = 12
+    for _ in range(trials):
+        rng.shuffle(unknown)
+        hands = [sorted(unknown[:17]), sorted(unknown[17:34])]
+        hands.insert(seat, own)
+        for j, prefix in enumerate(prefixes):
+            player.reset(*hands, sorted(unknown[34:]), mode="full")
+            for index, bid in enumerate(bids):
+                sync = player.sync_own_action if index == seat else player.sync_external_action
+                sync([bid])
+            for prior in prefix:
+                player.sync_external_action([prior])
+            observe(player, seat, 1)
+            action = player.act()
+            if action not in ([0], [1]):
+                raise Unavailable("加倍动作无效")
+            votes[j] += action[0]
+    # 未知前序会影响选择时保留原倍数。没有“不加倍”按钮，等待倒计时结束即可。
+    value = int(all(n > trials // 2 for n in votes))
+    return "double", value, [], "亮底前估计 · " + ("加倍" if value else "不加倍")
+
+
+def partial_play(player, data):
+    """未读到底牌时用公开记录约束候选。候选不会写回牌局，读到实牌就恢复正常重放。"""
+    if data.get("bottom") != [] or data.get("doubles") != []:
+        raise Unavailable("缺底牌估计只适用已确认地主且无顺序加倍的普通牌局")
+    bids = numbers(data.get("bids"), 3, "叫分")
+    if bids and not max(bids):
+        raise Unavailable("尚未确定地主")
+    seat = data.get("seat")
+    history = data.get("plays")
+    if type(seat) is not int or seat not in range(3) or not isinstance(history, list) or len(history) > 162:
+        raise Unavailable("座位或出牌记录无效")
+    landlord = bids.index(max(bids)) if bids else 0
+    hand = cards(data.get("hand"), "本家手牌")
+    played = [Counter(), Counter(), Counter()]
+    for i, move in enumerate(history):
+        played[(landlord + i) % 3] += cards(move, "历史动作", allow_pass=True)
+    used = hand + sum(played, Counter())
+    if used - DECK:
+        raise Unavailable("已知点数超过一副牌")
+    fixed = played[landlord] + (hand if landlord == seat else Counter())
+    remaining = sorted((DECK - used).elements())
+    if not 0 <= 20 - fixed.total() <= len(remaining):
+        raise Unavailable("地主初始牌数量不符")
+    # 从合法的地主初始 20 张中抽取三张，包含地主已经打出的牌。每组还要经过
+    # 真实规则、手牌余量和两种暗牌分配核对；任何跨候选的分歧只显示建议。
+    rng = random.Random(bytes([seat, landlord, *bids, *sorted(used.elements())]))
+    replies = []
+    observed = set()
+    for _ in range(30):
+        pool = list(fixed.elements()) + rng.sample(remaining, 20 - fixed.total())
+        kitty = tuple(sorted(rng.sample(pool, 3)))
+        if kitty in observed:
+            continue
+        observed.add(kitty)
+        hypothesis = dict(data, mode="bid123" if bids else "pure", bottom=[LABELS[c] for c in kitty])
+        pos = parse(hypothesis)
+        if pos.phase != 2:
+            raise Unavailable("缺底牌时只做出牌估计")
+        replies.append(suggest(player, pos))
+        if len(replies) == 3:
+            break
+    if len(replies) != 3:
+        raise Unavailable("无法生成三组不同的合法底牌")
+    votes = Counter(tuple(r[2]) for r in replies)
+    top, count = votes.most_common(1)[0]
+    if count == 1:
+        raise Unavailable("三组底牌估计均不同，请框选三张底牌")
+    kind, value, ranks, text = next(r for r in replies if tuple(r[2]) == top)
+    return dict(ok=True, kind=kind, value=value, cards=ranks, text=f"{text} · 底牌估计 {count}/3",
+                consensus=(count == len(replies)))
+
+
+def main():
+    player = None
+    # 每行独立请求。合法性错误不会污染下一局，模型权重在同一进程内只装入一次。
+    for line in sys.stdin.buffer:
+        req_id = 0
+        try:
+            data = json.loads(line)
+            if not isinstance(data, dict) or type(data.get("id", 0)) is not int:
+                raise Unavailable("请求编号无效")
+            req_id = data.get("id", 0)
+            # 在预热界面装入权重，不创建虚构牌局或发送操作。
+            if data.get("mode") == "warmup":
+                if player is None:
+                    player = load_player()
+                print(json.dumps({"id": req_id, "ok": True, "text": "Max ready"}), flush=True)
+                continue
+            if data.get("mode") == "partial":
+                if player is None:
+                    player = load_player()
+                reply = partial_play(player, data)
+                print(json.dumps(dict(id=req_id, **reply), ensure_ascii=False), flush=True)
+                continue
+            covered = data.get("mode") == "covered"
+            state = None if covered else parse(data)
+            if player is None:
+                player = load_player()
+            kind, value, ranks, text = covered_double(player, data) if covered else suggest(player, state)
+            reply = dict(ok=True, kind=kind, value=value, cards=ranks, text=text)
+        except (json.JSONDecodeError, UnicodeError):
+            reply = dict(ok=False, text="请求格式错误")
+        except Unavailable as exc:
+            reply = dict(ok=False, text=str(exc))
+        except (ImportError, OSError):
+            reply = dict(ok=False, text="请检查 Python 环境和本机推理组件")
+        except Exception as exc:
+            print(f"HyperDou-Max {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            reply = dict(ok=False, text="HyperDou-Max 推理失败，已暂停建议")
+        print(json.dumps(dict(id=req_id, **reply), ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

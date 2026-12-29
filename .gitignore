@@ -1,0 +1,26 @@
+# 本机编译和下载的推理文件放在安装包，不提交到源码历史。
+.DS_Store
+*.app/
+.douking.*/
+.build/
+dist/
+Releases/
+.venv/
+__pycache__/
+*.py[cod]
+Engine/weights/
+Engine/doudizhu_rs.so
+Engine/target/
+# 采样、回放和签名均只留本机。
+Samples/
+Reports/
+*.jsonl
+*.log
+*.p12
+*.pfx
+*.pem
+*.key
+*.cer
+*.mobileprovision
+.env
+.env.*

@@ -1,0 +1,51 @@
+import Foundation
+
+// 视觉位置与轮转顺序相同。seats 在单局固定，模型编号从首叫者开始。
+enum Seat: Int, CaseIterable, Codable {
+    case me = 0
+    case right = 1
+    case left = 2
+    var label: String { ["我", "右家", "左家"][rawValue] }
+    func next(_ n: Int = 1) -> Seat { Seat(rawValue: (rawValue + (n % 3) + 3) % 3)! }
+}
+
+struct Word {
+    let text: String
+    let box: CGRect
+    let score: Float
+}
+
+enum Command: Hashable {
+    case bid(Int)
+    case double(Int)
+    case play, pass
+}
+
+struct Buttons {
+    var targets: [Command: CGRect] = [:]
+    var offered: Set<Command> = []
+    var rowEnabled = false
+    var bids: [Seat: Int] = [:]
+    var doubles: [Seat: Int] = [:]
+    var passes: Set<Seat> = []
+    var settlement = false
+    var words: [Word] = []
+
+    // 托管只是客户端接管了输入，公开动作仍然有效。与充值弹窗、特殊玩法分别处理。
+    var managed: Bool {
+        words.contains {
+            let text = $0.text.filter { !$0.isWhitespace }
+            return text.contains("取消托管") || text.contains("托管中")
+        }
+    }
+    var coveredDouble: Bool { offered == [.double(1)] && rowEnabled }
+}
+
+struct TableRead {
+    var played: [Seat: [RankHit]] = [:]
+    var bottom: [RankHit] = []
+    var remaining: [Seat: Int] = [:]
+    var landlord: Seat?
+    var turn: Seat?
+    var passes: Set<Seat> = []
+}

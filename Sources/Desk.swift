@@ -1,0 +1,798 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum Photo {
+    static func decode(_ url: URL) -> CGImage? {
+        guard let s = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2400,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(s, 0, options as CFDictionary)
+    }
+}
+
+final class Desk: ObservableObject {
+    @Published var image: CGImage?
+    @Published var live = false
+    @Published var paused = false
+    @Published var status = "未连接"
+    @Published var cards = [RankHit]()
+    @Published var note = ""
+    weak var window: NSWindow?
+
+    private let feed = WindowFeed()
+    private var mostRecent: CGImage?
+    private let queue = DispatchQueue(label: "local.douking.recognize", qos: .userInitiated)
+    private let scanCache = HandCache()
+    private var processing = false, pending = false
+    private var epoch = 0
+    private let memoryKey = "cardGlyphsV1"
+    private var samples = [Glyph]()
+
+    @Published var round = RoundState()
+    @Published var advice = ""
+    @Published var detail = "从叫分前连接，自动识别并记牌"
+    @Published var automatic = false
+    @Published var showingPermission = false
+    @Published var editingRound = false
+    @Published var focusBand = "hand"
+    @Published var regions: [String: CGRect] = [:]
+    @Published var overlay: [CGRect] = []
+    @Published var controls: [CGRect] = []
+    @Published var detectedBottom = [String]()
+    @Published var readout = ""
+    @Published var warming = true
+
+    @Published private(set) var sampling =
+        UserDefaults.standard.object(forKey: "recordMatches") as? Bool ?? true
+    @Published private(set) var recording = false
+    @Published private(set) var samplingError = ""
+    @Published private var sampleCount = 0
+    @Published private var omitted = 0
+    @Published private var markStatus = ""
+    private var sampler: GameSampler?
+    private var sampleGeneration = 0
+    private var connectionID = UUID().uuidString
+    private var markSerial = 0
+    private let sampleRoot: URL
+
+    var samplingStatus: String {
+        if !sampling { return "已关闭" }
+        if !samplingError.isEmpty { return "采样已停止" }
+        if !markStatus.isEmpty { return markStatus }
+        if !live { return "等待连接" }
+        if paused { return "已暂停" }
+        if !recording { return "等待牌局" }
+        return "已存 \(sampleCount) 张" + (omitted == 0 ? "" : " · 跳过 \(omitted)")
+    }
+
+    private func startSampling() {
+        guard sampling, live, sampler == nil, samplingError.isEmpty else { return }
+        sampleGeneration += 1
+        let generation = sampleGeneration
+        sampleCount = 0
+        omitted = 0
+        let store = SampleStore(root: sampleRoot) { [weak self] state in
+            guard let self, self.sampleGeneration == generation else { return }
+            self.sampleCount = state.frames
+            self.omitted = state.skipped
+            if !state.error.isEmpty {
+                self.samplingError = state.error
+                self.sampler = nil
+                self.recording = false
+            }
+        }
+        sampler = GameSampler(store: store, sessionID: connectionID)
+    }
+
+    private func endSampling(_ reason: String) {
+        sampler?.finish(reason)
+        sampler = nil
+        sampleGeneration += 1
+        markStatus = ""
+        recording = false
+    }
+
+    func setSampling(_ on: Bool) {
+        guard sampling != on else { return }
+        sampling = on
+        UserDefaults.standard.set(on, forKey: "recordMatches")
+        samplingError = ""
+        if on {
+            startSampling()
+            refresh()
+        } else {
+            endSampling("disabled")
+        }
+    }
+
+    func openSamples() {
+        do {
+            try FileManager.default.createDirectory(
+                at: sampleRoot, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            NSWorkspace.shared.open(sampleRoot)
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.runModal()
+        }
+    }
+
+    func markSample() {
+        guard live, let sampler, let image, let scene = lastScene else { return }
+        sampler.mark(image: image, scene: scene, regions: regions, round: round)
+        recording = !paused
+        markSerial += 1
+        let serial = markSerial
+        markStatus = "已标记"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            if self?.markSerial == serial { self?.markStatus = "" }
+        }
+    }
+
+    private func sample(
+        _ scene: Scene, _ frame: CGImage, _ capture: TimeInterval, stable: Bool, conflict: String? = nil
+    ) {
+        guard live, !paused, let sampler else { return }
+        sampler.observe(
+            scene, image: frame, capture: capture, stable: stable, regions: regions, automatic: automatic,
+            before: round, after: observer.round, conflict: conflict, sent: pendingMove)
+        if recording != sampler.active { recording = sampler.active }
+    }
+
+    private let input = WindowInput()
+    private var observer = RoundObserver()
+    private var previous: Scene?
+    private var lastScene: Scene?
+    private var lastTime: TimeInterval = 0
+    private var pendingMove: SentMove?
+    private var pendingTime: TimeInterval = 0
+    private var actionTime: TimeInterval = 0
+    private var blockedSince: TimeInterval?
+    private var key: MoveRequest?
+    private var action: ConfirmedAction?
+    private var modelSerial = 0
+    private var stableFailures = 0
+    private var stopReason = ""
+    private var stoppedAt: TimeInterval = 0
+    private var lastHold = ""
+    private var lastRefresh: TimeInterval = 0
+    private var touched = false
+    private var watch: Timer?
+    private var rulesFailure = ""
+    private var sourceGeneration: Int?
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    var region: CGRect? { regions[focusBand] }
+
+    // 画面余量和已入账余量分别展示。未辨明漏牌前，不能用屏幕数字直接改写牌史或喂给模型。
+    var unmatchedCounts: [Seat: Int] {
+        guard round.phase == .play, let e = lastScene?.facts, !e.settlement, !e.dragging else { return [:] }
+        return e.remaining.filter { seat, count in
+            seat != .me && count < (round.remaining[seat] ?? count)
+        }
+    }
+
+    // 等其他玩家和等待模型是两件不同的事，面板直接显示当前在做什么。
+    var decisionTitle: String {
+        if paused { return "已定格" }
+        if !live && image == nil { return "等待连接" }
+        if warming { return cards.isEmpty ? "正在准备识别" : "手牌预览 · \(cards.count) 张" }
+        if round.phase == .end {
+            if round.bids == [0, 0, 0] { return "本局流局" }
+            if let side = round.remaining.first(where: { $0.value == 0 })?.key {
+                return side == .me ? "我已出完" : side.label + "已出完"
+            }
+            return "本局结束"
+        }
+        if lastScene?.facts.managed == true { return "托管中 · 继续记牌" }
+        if !unmatchedCounts.isEmpty {
+            return lastScene?.facts.playing == true ? "轮到我 · 正在补记" : "正在核对出牌"
+        }
+        if !advice.isEmpty { return advice }
+        if !rulesFailure.isEmpty { return "本手未决策" }
+        if key != nil { return "Max 计算中" }
+        if round.phase == .waiting && cards.count == 17 { return "起手牌已识别" }
+        if round.phase == .reveal { return "正在读底牌" }
+        if let s = round.next { return s == .me ? "轮到我" : s.label + "行动中" }
+        return "正在识别牌桌"
+    }
+
+    private func invalidateAdvice() {
+        modelSerial += 1
+        key = nil
+        action = nil
+        advice = ""
+        rulesFailure = ""
+        touched = false
+        blockedSince = nil
+        lastHold = ""
+    }
+
+    private func disarm(_ reason: String = "") {
+        if automatic { sampler?.event("stop", reason: reason.isEmpty ? "manual" : reason) }
+        input.stop()
+        automatic = false
+        stopReason = reason
+        stoppedAt = now
+        if !reason.isEmpty { detail = reason }
+        stableFailures = 0
+        if touched { invalidateAdvice() }
+    }
+
+    private func installMonitor() {
+        watch?.invalidate()
+        watch = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: true) { [weak self] _ in
+            guard let self, self.live, !self.paused else { return }
+            if let move = self.pendingMove, self.now - self.pendingTime > 5.5, move.before == self.round {
+                self.sampler?.event("timeout", reason: "未获画面确认")
+                self.disarm("动作未获画面确认，已停止。请核对本局记录")
+                self.pendingMove = nil
+                self.invalidateAdvice()
+            }
+            if self.automatic && self.input.ready && self.now - self.lastTime > 4 && !self.warming {
+                self.disarm("共享画面中断，已停止自动操作")
+            }
+            if self.now - self.lastTime > 0.48
+                && (self.automatic || self.previous != nil || self.pendingMove != nil)
+            {
+                self.refresh()
+            }
+        }
+    }
+
+    private func refresh() {
+        guard live, !paused, now - lastRefresh > 0.29 else { return }
+        lastRefresh = now
+        feed.refresh()
+    }
+
+    private static let waitingAccess = "等待系统允许此版本发送点击"
+
+    func permissionReady() {
+        // 系统设置返回后，清理旧的权限提示。只更新文字，仍需本人明确开启自动操作。
+        if stopReason == Self.waitingAccess { stopReason = "" }
+        if detail == Self.waitingAccess { detail = "点击已获允许，可开启自动操作" }
+    }
+
+    func setAutomatic(_ value: Bool) {
+        if !value {
+            disarm("已关闭自动操作")
+            return
+        }
+        guard live, !paused, !editingRound, !showingPermission else { return }
+        guard !warming else {
+            detail = "等待文字识别预热完成后再开启"
+            return
+        }
+        guard WindowInput.hasAccess else {
+            disarm(Self.waitingAccess)
+            showingPermission = true
+            return
+        }
+        if let problem = input.arm(feed: feed) {
+            disarm(problem)
+            return
+        }
+        if !rulesFailure.isEmpty { invalidateAdvice() }
+        previous = nil
+        stopReason = ""
+        stableFailures = 0
+        automatic = true
+        sampler?.event("arm")
+        lastTime = now
+        detail = "请在 20 秒内切回选中的游戏窗口"
+        refresh()
+    }
+
+    func resetRound() {
+        sampler?.finish("reset")
+        recording = false
+        disarm()
+        pendingMove = nil
+        previous = nil
+        observer = RoundObserver()
+        round = observer.round
+        invalidateAdvice()
+        detail = "等待新局叫分，或点校正恢复本局"
+    }
+
+    func editRound() {
+        disarm()
+        if live && !paused { togglePause() }
+        editingRound = true
+    }
+
+    func replaceRound(_ confirmed: RoundState) { applyRecord(confirmed, undo: false) }
+
+    private func applyRecord(_ confirmed: RoundState, undo: Bool) {
+        sampler?.edit(confirmed, undo: undo)
+        disarm()
+        pendingMove = nil
+        invalidateAdvice()
+        observer.replace(confirmed, visible: lastScene?.facts)
+        round = confirmed
+        previous = nil
+        detail = paused ? "记录已更新，点继续恢复跟踪" : "记录已更新"
+        if !live, let request = confirmed.request { decide(request) }
+    }
+
+    func undo() {
+        if live && !paused { togglePause() }
+        var copy = round
+        copy.undo()
+        applyRecord(copy, undo: true)
+    }
+
+    private func show(_ value: String) {
+        if !stopReason.isEmpty && now - stoppedAt < 4 {
+            detail = stopReason
+        } else if automatic && !input.ready {
+            detail = "请在 20 秒内切回所选窗口"
+        } else {
+            detail = value
+        }
+    }
+
+    private func hold(_ reason: String, obstruction: Bool = false) {
+        // 临时遮挡只暂停本帧的输入，已核对的动作不会因缺一帧而被清空。
+        if reason != lastHold && live {
+            sampler?.event("hold", reason: reason)
+            lastHold = reason
+        }
+        if obstruction && automatic && touched {
+            if let since = blockedSince, now - since > 3.5 {
+                disarm("选牌后未能确认，已停止。" + reason)
+                return
+            }
+            if blockedSince == nil { blockedSince = now }
+        }
+        show(reason)
+    }
+
+    private func decide(_ request: MoveRequest) {
+        guard key != request else { return }
+        invalidateAdvice()
+        key = request
+        let token = modelSerial
+        sampler?.request(request, token: token)
+        show("Max 正在重放公开记录并搜索…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let reply = MaxEngine.shared.run(request)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let stale = token != self.modelSerial || self.round.request != request
+                self.sampler?.reply(reply, token: token, stale: stale)
+                if stale { return }
+                guard reply.ok, reply.command != nil else {
+                    self.rulesFailure = reply.text
+                    if self.automatic && request.mode != "partial" && request.mode != "covered" {
+                        self.disarm(reply.text)
+                    }
+                    self.show(reply.text)
+                    return
+                }
+                self.advice = reply.text
+                self.actionTime = self.now
+                self.action = ConfirmedAction(self.round, reply)
+                if request.mode == "partial" {
+                    self.show(reply.consensus == true ? "底牌未读全 · 三组估计一致" : "底牌候选有分歧，仅显示建议")
+                } else {
+                    self.show(self.automatic ? "按最新画面执行" : "仅建议 · 已核对本家手牌与公开记录")
+                }
+                // 回包只缓存动作，不得在计算前的画面上直接点击。
+                self.refresh()
+            }
+        }
+    }
+
+    private func consume(_ scene: Scene, frame: CGImage, capture: TimeInterval) {
+        lastTime = now
+        image = frame
+        cards = scene.hand
+        overlay = scene.marks
+        controls = Array(scene.buttons.targets.values)
+        detectedBottom = scene.facts.bottom
+        lastScene = scene
+        let e = scene.facts
+        if scene.previewOnly {
+            // 缺少按钮和气泡时只预览、采样，不向正式牌史写入猜测的动作。
+            note = Self.hint(scene.hand, manual: regions["hand"] != nil)
+            if !paused {
+                detail = "正在准备中文识别，完成后自动检测叫分和出牌"
+                sample(scene, frame, capture, stable: false)
+            }
+            return
+        }
+        // 叫分按钮一消失就撤下旧建议，并作废仍在计算的旧回包。不能让上一阶段
+        // 的“叫 3 分”覆盖已亮出的底牌和本轮跟牌，即使当前帧暂时缺少某个点数。
+        if let current = key {
+            let passed =
+                (round.phase == .bid && !e.bidding
+                    && (e.bids[.me] != nil || e.hand.count > 17 || e.bottom.count == 3 || e.playing
+                        || e.doubling))
+                || (current.mode == "covered" && !e.coveredDouble && (e.playing || e.bottom.count == 3))
+                || (round.phase == .double && !e.doubling && e.playing)
+                || (round.phase == .play && !e.myControls && !e.dragging && !e.hand.isEmpty
+                    && e.hand.count < round.hand.count && (e.played[.me] != nil || e.turn == .right))
+            if passed { invalidateAdvice() }
+        }
+        readout = [Seat.left, .me, .right].compactMap { s -> String? in
+            if let b = e.bids[s] { return s.label + (b == 0 ? "不叫" : "叫\(b)分") }
+            if let d = e.doubles[s] { return s.label + (d == 0 ? "不加倍" : "加倍") }
+            guard let move = e.played[s] else { return nil }
+            return s.label + " " + (move.isEmpty ? "不出" : Pack.display(move))
+        }.joined(separator: "   ·   ")
+        note = Self.hint(scene.hand, manual: regions["hand"] != nil)
+        if paused { return }
+        let prior = previous
+        let stable = !live || (prior.map { scene.matches($0) } ?? false)
+        previous = scene
+        do {
+            guard try observer.ingest(e, previous: prior?.facts, sent: pendingMove, live: live) else {
+                sample(scene, frame, capture, stable: stable)
+                hold("等待同一手牌或余量确认", obstruction: true)
+                refresh()
+                return
+            }
+        } catch {
+            sample(scene, frame, capture, stable: stable, conflict: error.localizedDescription)
+            if e.managed {
+                hold("游戏正在托管，继续跟踪公开出牌")
+                refresh()
+                return
+            }
+            if automatic && pendingMove != nil && stable && !e.managed {
+                stableFailures += 1
+                if stableFailures >= 2 { disarm(error.localizedDescription) }
+            }
+            hold(error.localizedDescription, obstruction: true)
+            if !stable { refresh() }
+            return
+        }
+        // 记录同一帧造成的真实状态变化后，再清理等待确认的点击及旧模型请求。
+        let block = observer.block(e)
+        let mismatch = block.flatMap { value in
+            ["不符", "缺失", "冲突", "漏记", "未读清", "手牌读到", "补记"].contains(where: value.contains) ? value : nil
+        }
+        sample(scene, frame, capture, stable: stable, conflict: mismatch)
+        if round != observer.round {
+            if automatic && touched && pendingMove == nil && !e.managed { disarm("选牌期间局面改变，已停止") }
+            round = observer.round
+            pendingMove = nil
+            invalidateAdvice()
+        }
+        if round.phase == .end {
+            note = "本局结束"
+        } else if e.dragging {
+            note = "手动选牌中"
+        } else if !e.hand.isEmpty && round.hand == e.hand && e.issue.isEmpty {
+            note = e.managed ? "托管中 · 手牌已同步" : "手牌已同步 · 点击牌面可校正"
+        }
+        if e.managed {
+            if key != nil { invalidateAdvice() }
+            hold("游戏正在托管，继续记牌；取消托管后恢复操作")
+            return
+        }
+        if pendingMove != nil {
+            show("已提交，等待游戏确认")
+            refresh()
+            return
+        }
+        if let reason = block {
+            if round.phase == .waiting && e.hand.count == 17 && !e.playing && e.bottom.isEmpty {
+                hold("已读到 17 张手牌，正在跟踪叫分")
+            } else {
+                hold(reason, obstruction: true)
+            }
+            if !stable { refresh() }
+            return
+        }
+        stableFailures = 0
+        guard let request = round.request else {
+            show("等待同步完整记录")
+            return
+        }
+        decide(request)
+        guard let command = action?.reply.command else {
+            if !rulesFailure.isEmpty { show(rulesFailure) }
+            return
+        }
+        if round.blindOffer && command == .double(0) {
+            show("本场不加倍无需点击，倒计时后自动翻底")
+            return
+        }
+        if round.missingBottom && action?.reply.consensus != true {
+            hold("底牌候选有分歧，仅显示建议。可直接框选顶部三张底牌")
+            return
+        }
+        guard automatic else {
+            show(round.missingBottom ? "仅建议 · 底牌未读全，三组估计一致" : "仅建议 · 已核对本家手牌与公开记录")
+            return
+        }
+        guard input.ready else {
+            show("等待游戏窗口回到前台")
+            return
+        }
+        guard input.canUse(frame), let stamp = feed.captureTime(of: frame),
+            stamp >= actionTime, now - stamp < 0.95
+        else {
+            hold("等待当前窗口的新画面", obstruction: true)
+            refresh()
+            return
+        }
+        guard scene.permits(command, after: prior) else {
+            hold("等待对应按钮与手牌位置稳定", obstruction: true)
+            refresh()
+            return
+        }
+        guard e.rowEnabled, scene.hand.allSatisfy({ $0.box.minY >= 0.54 && $0.usable }) else {
+            disarm("手牌区域或按钮状态不可靠")
+            return
+        }
+        // 选牌后只能用鼠标释放之后重新采集的原始图像。卡面改变时重新等待稳定帧。
+        guard let step = action?.step(frame, scene: scene, observer: observer) else { return }
+        switch step {
+        case .select(let point):
+            lastHold = ""
+            let problem = input.click(point, frame: frame)
+            sampler?.click(point, token: modelSerial, failure: problem)
+            if let issue = problem {
+                disarm(issue)
+                return
+            }
+            blockedSince = nil
+            previous = nil
+            touched = true
+            show("正在核对选牌效果")
+        case .commit(let point, let move):
+            lastHold = ""
+            let problem = input.click(point, frame: frame)
+            sampler?.click(point, move: move, token: modelSerial, failure: problem)
+            if let issue = problem {
+                disarm(issue)
+                return
+            }
+            previous = nil
+            pendingMove = move
+            pendingTime = now
+            touched = false
+            show("已提交，等待游戏确认")
+        case .wait(let reason):
+            if let blockedSince, now - blockedSince > 3.5 {
+                disarm(reason + "，未能确认，已停止")
+                return
+            }
+            if blockedSince == nil { blockedSince = now }
+            show(reason)
+            refresh()
+        case .stop(let reason): disarm(reason)
+        }
+    }
+
+    init(sampleRoot: URL = SampleStore.defaultRoot) {
+        self.sampleRoot = sampleRoot
+        input.onStop = { [weak self] reason in self?.disarm(reason) }
+        // 预热可能触发系统首次编译，不能占用处理实时牌面的串行队列。
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            ButtonReader.warmup()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.warming = false
+                // 静止窗口和导入图片不一定有下一帧，主动按完整流程重读最近的画面。
+                self.request()
+                self.refresh()
+            }
+        }
+
+        if let data = UserDefaults.standard.data(forKey: memoryKey),
+            let saved = try? JSONDecoder().decode([Glyph].self, from: data)
+        {
+            samples = Array(saved.suffix(96))
+        }
+        feed.onState = { [weak self] name, sharing in
+            guard let self else { return }
+            self.endSampling(sharing ? "stream_change" : "disconnect")
+            let sameWindow = sharing && self.sourceGeneration == self.feed.generation
+            self.disarm()
+            self.invalidateAdvice()
+            self.watch?.invalidate()
+            self.reset()
+            self.pendingMove = nil
+            if !sameWindow {
+                self.connectionID = UUID().uuidString
+                self.resetRound()
+                self.regions.removeAll()
+                self.focusBand = "hand"
+            }
+            self.sourceGeneration = sharing ? self.feed.generation : nil
+            self.status = name
+            self.live = sharing
+            // 连线标志生效后再启动采样，避免首次选窗被当成离线截图。
+            if sharing {
+                self.installMonitor()
+                self.startSampling()
+            }
+            self.detail = sharing ? "等待首帧" : "从叫分前连接，自动识别并记牌"
+        }
+        feed.onFrame = { [weak self] frame in
+            guard let self else { return }
+            if self.image == nil { self.image = frame }
+            self.mostRecent = frame
+            if !self.paused { self.request() }
+        }
+    }
+
+    private func reset() {
+        epoch += 1
+        previous = nil
+        lastScene = nil
+        overlay = []
+        controls = []
+        detectedBottom = []
+        readout = ""
+        editingRound = false
+        image = nil
+        mostRecent = nil
+        pending = false
+        paused = false
+        cards = []
+        note = ""
+    }
+
+    func choose() {
+        disarm()
+        if let window { feed.choose(excluding: window) }
+    }
+
+    func stop() {
+        feed.stop()
+        status = "未连接"
+    }
+
+    func togglePause() {
+        guard live, image != nil else { return }
+        disarm()
+        previous = nil
+        paused.toggle()
+        sampler?.event(paused ? "pause" : "resume")
+        recording = !paused && sampler?.active == true
+        detail = paused ? "已定格，自动操作已关闭" : "正在同步最新画面"
+        // 定格的图像与牌面来自同一帧。恢复时只分析当前最新一帧。
+        epoch += 1
+        pending = false
+        if !paused { request() }
+    }
+
+    func load() {
+        disarm()
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff, .webP, .bmp]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        open(url)
+    }
+
+    func open(_ url: URL) {
+        guard let frame = Photo.decode(url) else {
+            let alert = NSAlert()
+            alert.messageText = "无法打开图片"
+            alert.informativeText = "请检查文件是否完整，或改用 PNG、JPEG 截图。"
+            alert.runModal()
+            return
+        }
+        stop()
+        status = "截图 · " + url.lastPathComponent
+        mostRecent = frame
+        image = frame
+        request()
+    }
+
+    func save() {
+        guard let image else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "DouKing-\(Int(Date().timeIntervalSince1970)).png"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard
+            let writer = CGImageDestinationCreateWithURL(
+                url as CFURL, UTType.png.identifier as CFString, 1, nil)
+        else {
+            note = "无法写入所选位置"
+            return
+        }
+        CGImageDestinationAddImage(writer, image, nil)
+        if !CGImageDestinationFinalize(writer) { note = "保存失败，请检查文件权限" }
+    }
+
+    func setRegion(_ box: CGRect?) {
+        disarm()
+        previous = nil
+        regions[focusBand] = box
+        epoch += 1
+        cards = []
+        note = "正在识别…"
+        request()
+    }
+
+    func correct(_ index: Int, _ rank: String) {
+        guard cards.indices.contains(index), !live || paused else { return }
+        if live, let image, let scene = lastScene {
+            sampler?.mark(image: image, scene: scene, regions: regions, round: round, index: index, to: rank)
+        }
+        var sample = cards[index].sample
+        sample.rank = rank
+        // 同一字形的最近一次校正优先，避免自相矛盾的样本永久叠加。
+        samples.removeAll { $0.ink == sample.ink && $0.aspect == sample.aspect }
+        samples = Array((samples + [sample]).suffix(96))
+        invalidateAdvice()
+        if !live { resetRound() }
+        UserDefaults.standard.set(try? JSONEncoder().encode(samples), forKey: memoryKey)
+        epoch += 1
+        request()
+    }
+
+    func forget() {
+        disarm()
+        invalidateAdvice()
+        if !live { resetRound() }
+        samples = []
+        UserDefaults.standard.removeObject(forKey: memoryKey)
+        epoch += 1
+        request()
+    }
+
+    // 一次只有一个识别任务。积压时仅保留最新画面，切换来源后丢弃旧任务结果。
+    private func request() {
+        guard let frame = paused ? image : mostRecent else { return }
+        if processing {
+            pending = true
+            return
+        }
+        let token = epoch
+        let capture = live ? (feed.captureTime(of: frame) ?? now) : now
+        let areas = regions
+        let expected = round.remaining[.me]
+        let knownHand = round.hand
+        let learned = samples
+        let previewOnly = warming
+        processing = true
+        let cache = scanCache
+        queue.async { [weak self] in
+            let scene = autoreleasepool {
+                Scene.read(
+                    frame, regions: areas, custom: learned, expected: expected, cache: cache, revision: token,
+                    knownHand: knownHand, previewOnly: previewOnly)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.processing = false
+                if self.epoch == token, self.warming == previewOnly {
+                    self.consume(scene, frame: frame, capture: capture)
+                }
+                if self.pending {
+                    self.pending = false
+                    self.request()
+                }
+            }
+        }
+    }
+
+    static func hint(_ hits: [RankHit], manual: Bool) -> String {
+        guard !hits.isEmpty else { return manual ? "请框住完整点数，四周稍留空白" : "找不到完整牌列，可拖框选择" }
+        let ranks = hits.map(\.rank)
+        if ranks.contains("?") { return "有牌面待确认，点击可校正" }
+        let order = ["大王", "小王", "2", "A", "K", "Q", "J", "10", "9", "8", "7", "6", "5", "4", "3"]
+        let ids = ranks.map { order.firstIndex(of: $0) ?? 99 }
+        let counts = Dictionary(grouping: ids, by: { $0 })
+        if counts.contains(where: { $0.value.count > ($0.key < 2 ? 1 : 4) }) {
+            return "同点数张数异常，请核对"
+        }
+        if !manual && ids != ids.sorted() && ids != ids.sorted(by: >) { return "牌序异常，请核对或框选" }
+        if hits.contains(where: { $0.score < 0.75 && !$0.verifiedJoker }) { return "有难辨认的点数，点击牌面可校正" }
+        return "点击牌面可校正"
+    }
+}
