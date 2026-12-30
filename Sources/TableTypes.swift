@@ -42,6 +42,9 @@ struct Buttons {
     var doubles: [Seat: Int] = [:]
     var passes: Set<Seat> = []
     var settlement = false
+    // 仅给自动采样区分不同结算弹窗，不作为确认终局或允许点击的依据。
+    var settlementDialog: String?
+    var reviewedBeanNumeral: String?
     var score = TableScore()
     // 仅用于解除客户端托管，不参加叫分或出牌按钮的判定。
     var cancelManaged: CGRect?

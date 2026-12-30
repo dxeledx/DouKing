@@ -597,6 +597,86 @@ enum ButtonReader {
         return words(scaled, region: box.applying(CGAffineTransform(scaleX: 1 / w, y: 1 / h)))
     }
 
+    // 无标题栏投屏在结算时没有手牌和头像余量。用三列同高表头或成组的专有
+    // 弹窗文案继续定位欢乐场，不能只因为出现“继续游戏”就切换到这套界面。
+    private static func refineSettlement(_ image: CGImage, result: inout Buttons, profile: TableProfile) {
+        let ratio = CGFloat(image.width) * 9 / (16 * CGFloat(image.height))
+        guard (0.78...1.035).contains(ratio), profile.layout != .classic,
+            !result.words.contains(where: { $0.box.midY < 0.12 && $0.text.uppercased().contains("JJ斗地主") })
+        else { return }
+        let content = min(1, ratio)
+        func box(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+            CGRect(x: x, y: 1 - content + y * content, width: w, height: content * h)
+        }
+        let texts = result.words.map { clean($0.text) }
+        func has(_ term: String) -> Bool { texts.contains { $0.contains(term) } }
+        let video = has("观看视频") && has("欢乐豆") && has("暴击领豆")
+        let offer = has("欢乐豆补助") && (has("领豆") || has("加赠"))
+        if video { result.settlementDialog = "video" }
+        else if offer { result.settlementDialog = "offer" }
+        else if has("新手奖励") && has("完成再来一局") { result.settlementDialog = "task" }
+        else if has("恭喜获得") && has("奖励已直接到账") { result.settlementDialog = "received" }
+        guard result.score.hasColumns || result.settlementDialog != nil else { return }
+        result.layout = .compact
+        // 无标题栏的小窗偶尔把补助数字前的金币识别成货币符号。只复读标题下方
+        // 那行低置信度的大字。保留原文，复读结果只能用于核对关闭叉号。
+        if offer && has("新手特权") {
+            let uncertain = result.words.filter { word in
+                let rect = word.box
+                return word.score < 0.40 && clean(word.text).hasPrefix("¥")
+                    && (0.34...0.54).contains(rect.width) && rect.height > content * 0.14
+                    && box(0.46, 0.49, 0.08, 0.13).contains(CGPoint(x: rect.midX, y: rect.midY))
+            }
+            if uncertain.count == 1, let word = uncertain.first {
+                let text = clean(word.text)
+                let digits = String(text.dropFirst())
+                let region = box(0.225, 0.38, 0.55, 0.28)
+                if (3...7).contains(digits.count), digits.utf8.allSatisfy({ (48...57).contains($0) }),
+                    [1200, 1580].allSatisfy({ scale in
+                        let line = scaledWords(image, region: region, reference: CGFloat(scale))
+                        return line.count == 1 && clean(line[0].text) == digits
+                    })
+                {
+                    result.reviewedBeanNumeral = text
+                }
+            }
+        }
+        // 弹窗本身不能证明牌局已结束。后续仍须经过结算状态和目标区域复核。
+        func retry(_ expected: String, near region: CGRect) {
+            let seen = result.words.filter { clean($0.text) == expected }
+            guard seen.count <= 1, (seen.first?.score ?? 0) < 0.45 else { return }
+            for size: CGFloat in [1720, 2150] {
+                let words = scaledWords(image, region: region, reference: size)
+                let valid = words.filter { clean($0.text) == expected && $0.score >= 0.45 }
+                if valid.count == 1, let word = valid.first {
+                    result.words.removeAll { clean($0.text) == expected && $0.box.intersects(region) }
+                    result.words.append(word)
+                    return
+                }
+            }
+        }
+        if video { retry("放弃", near: box(0.272, 0.64, 0.134, 0.139)) }
+        if result.score.hasColumns && has("玩热门") {
+            retry("继续游戏", near: box(0.50, 0.795, 0.25, 0.18))
+        }
+        // 小窗常把倍数旁的问号合进数字，标题栏高度也会改变各行间隔。保留原始
+        // 表头与胜负文字，单独放大三行数字。两次读数经同一套收支核对且一致才采信。
+        let field = box(0.35, 0.53, 0.475, 0.254)
+        let own = box(0.648, 0.53, 0.106, 0.084)
+        if result.score.hasColumns, result.score.change == nil, result.settlementDialog == nil,
+            result.words.contains(where: { own.contains(CGPoint(x: $0.box.midX, y: $0.box.midY))
+                && $0.text.contains(where: \.isNumber) })
+        {
+            let outer = result.words.filter { !field.contains(CGPoint(x: $0.box.midX, y: $0.box.midY)) }
+            func reread(_ scale: CGFloat) -> TableScore {
+                let numbers = scaledWords(image, region: field, reference: scale)
+                return TableScore.read(outer + numbers, layout: .compact)
+            }
+            let value = reread(1840)
+            if value.change != nil, value == reread(2220) { result.score = value }
+        }
+    }
+
     static func read(
         _ image: CGImage, profile: TableProfile = TableProfile(), originalWords: [Word]? = nil,
         band: CGRect? = nil
@@ -610,6 +690,11 @@ enum ButtonReader {
         result.rules = profile.rules
         result.score = TableScore.read(result.words, layout: result.layout)
         result.settlement = result.score.hasColumns || settlement(result.words)
+        if result.settlement || result.words.contains(where: {
+            $0.text.contains("领豆") || $0.text.contains("奖励") || $0.text.contains("欢乐豆补助")
+        }) {
+            refineSettlement(image, result: &result, profile: profile)
+        }
         let isCompact = result.layout == .compact
         // 消耗道具的选项必须唯一且与两个普通选项同排。弹窗里的“超级加倍”仍阻止输入。
         let boost = result.words.filter { clean($0.text) == "超级加倍" && (0.20...0.79).contains($0.box.midY) }
@@ -725,6 +810,37 @@ enum ButtonReader {
                 }
             }
             if needRetry(labels, layout: result.layout) { addLabels(strip.reversedWords()) }
+        }
+        // 跟牌行的“提示”和“出牌”可能先被看见，“不出”却粘在倒计时上。
+        // 只用右侧按钮和真实表盘缩小复读区域，点击位置必须来自本帧实读的独立文字。
+        if isCompact,
+            let play = labels.first(where: { $0.inBand && $0.action == .play &&
+                (0.645...0.784).contains($0.x) && (0.455...0.675).contains($0.y) }),
+            !labels.contains(where: { $0.action == .pass && $0.inBand && abs($0.y - play.y) < 0.034 }),
+            strip.clock(x: play.x - 0.24, y: play.y + 0.006, radius: CGFloat(strip.width) * 0.035)
+        {
+            // 字框位置的小数抖动会改变缩放后的描边。先把搜索窗对齐到半个百分点，
+            // 如果置信度低，须有第二种缩放读出同一位置的同一文字。
+            let region = CGRect(x: ((play.x - 0.43) * 200).rounded() / 200,
+                                y: ((play.y - 0.084) * 200).rounded() / 200, width: 0.17, height: 0.17)
+            var weak: Label?
+            for scale: CGFloat in [1640, 2180, 1360] {
+                let buttons = scaledWords(image, region: region, reference: scale)
+                if hasBlockingPrompt(buttons) { result.blocked = true; return result }
+                let candidates = buttons.compactMap(Label.init).filter {
+                    $0.inBand && $0.action == .pass && $0.text != "要不起" && $0.word.score >= 0.29
+                        && abs(play.x - $0.x - 0.347) < 0.03 && abs($0.y - play.y) < play.h * 0.55
+                        && strip.active($0)
+                }
+                guard candidates.count == 1, let item = candidates.first else { continue }
+                if item.word.score >= 0.45 || (weak?.text == item.text &&
+                    abs((weak?.x ?? 0) - item.x) < 0.007 && abs((weak?.y ?? 0) - item.y) < 0.009)
+                {
+                    labels.append(item)
+                    break
+                }
+                weak = item
+            }
         }
         let callRow = labels.first { $0.action == .choice(.call, 1) && $0.inBand && $0.y >= 0.40 }
         let parallel = isCompact || profile.rules == .contest

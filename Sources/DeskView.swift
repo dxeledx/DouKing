@@ -148,7 +148,8 @@ struct DeskView: View {
                 showProfile.toggle()
             } label: {
                 Label(
-                    desk.image == nil || compact ? "玩法与布局" : desk.tableTitle, systemImage: "rectangle.3.group"
+                    compact && desk.live && desk.profile.rules == .contest && desk.unsupportedMode == nil
+                        ? "三人叫抢" : desk.tableTitle, systemImage: "rectangle.3.group"
                 )
                 .fixedSize()
             }.buttonStyle(DeskButton()).help("选择叫牌规则、窗口布局或框选投屏中的整张牌桌")
@@ -174,8 +175,8 @@ struct DeskView: View {
                 }.buttonStyle(DeskButton()).fixedSize()
             }
             Button { desk.showingHistory = true } label: {
-                if compact { Image(systemName: "chart.bar.fill") }
-                else { Label("战绩", systemImage: "chart.bar.fill") }
+                if compact && desk.image != nil { Image(systemName: "chart.bar.fill") }
+                else { Label("战绩 " + desk.visibleTotals.rate, systemImage: "chart.bar.fill") }
             }.buttonStyle(DeskButton()).fixedSize().help("按模型、身份或续盘查看胜率").accessibilityLabel("对局战绩")
             SampleControls(desk: desk).fixedSize()
             if desk.image != nil || desk.live {
@@ -203,8 +204,8 @@ struct DeskView: View {
     private var scoreLine: some View {
         let s = desk.score
         return HStack(spacing: 9) {
-            if let delta = s.change {
-                Label((delta > 0 ? "+" : "") + String(delta) + " 豆", systemImage: "circle.hexagongrid.fill")
+            if let delta = s.change, let amount = s.changeText {
+                Label(amount + " 豆", systemImage: "circle.hexagongrid.fill")
                     .foregroundStyle(delta > 0 ? Felt.pine : Felt.vermilion)
             } else if let balance = s.balance {
                 Label(balance + " 豆", systemImage: "circle.hexagongrid.fill")

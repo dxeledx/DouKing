@@ -21,6 +21,7 @@ final class ControlReview {
             clock.midY < 0.595, !scene.buttons.rowWords.isEmpty, !e.hand.isEmpty,
             e.remaining.count == 3, e.remaining[.me] == e.hand.count,
             e.offered.isSubset(of: [.pass, .play]), !e.offered.isEmpty,
+            e.offered != [.play] || (scene.buttons.targets[.play]?.midX ?? 1) < 0.645,
             scene.hand.allSatisfy({ $0.usable && $0.box.minY > 0.595 }),
             let grid = Self.grid(image)
         else { return nil }

@@ -474,6 +474,77 @@ enum TableReader {
         return upper * 14 > area && lower * 14 > area && outside * 16 < area
     }
 
+    // 欢乐牌桌的长顺和连对可能折在头像内侧。第一行末尾露出的牌角正下方
+    // 还可以有第二个点数，即便二者相同也不能按横坐标合并。行列数只用于
+    // 验证形状，所有点数均须在原图逐个读到，不能用余量差补出缺少的对子。
+    private static func wrapped(_ image: CGImage, _ px: TablePixels, blob: TablePixels.Blob,
+                                side: Seat, custom: [Glyph]) -> [RankHit] {
+        let rect = blob.rect
+        let width = rect.width / px.w
+        let height = rect.height / px.w
+        guard (0.261...0.356).contains(width), (0.116...0.185).contains(height),
+            blob.density > 0.42, side != .me
+        else { return [] }
+        let num = Int(((height - 0.088) / 0.041).rounded()) + 1
+        guard (2...3).contains(num) else { return [] }
+        let step = (rect.height - px.w * 0.088) / CGFloat(num - 1)
+        guard (0.037...0.046).contains(step / px.w) else { return [] }
+        func line(_ level: Int) -> [RankHit] {
+            // 第二排的点数与第一排未被盖住的小花色挨得很近。从点数顶端
+            // 上方少许开始扫描，让花色轮廓在裁剪边缘被排除。
+            let y = rect.minY + CGFloat(level) * step + (level == 0 ? -1 : 0.095 * step)
+            let band = CGRect(x: rect.minX - 1, y: y,
+                              width: rect.width + 2, height: step * (level == 0 ? 0.98 : 0.84))
+            return RankReader.read(image, region: px.norm(band), custom: custom)
+        }
+        let top = line(0)
+        guard (8...10).contains(top.count), let first = top.first, let last = top.last else { return [] }
+        let dx = (last.box.midX - first.box.midX) / CGFloat(top.count - 1)
+        let anchor = top.map(\.box.minY).sorted()[top.count/2]
+        let size = top.map(\.box.height).sorted()[top.count/2]
+        guard (0.026...0.034).contains(dx), (0.60...0.79).contains(size * px.h / step),
+            (0.15...0.76).contains((first.box.midX * px.w - rect.minX) / (dx * px.w)),
+            (1.35...2.2).contains((rect.maxX - last.box.midX * px.w) / (dx * px.w))
+        else { return [] }
+        var hits = [RankHit]()
+        func aligned(_ part: RankHit, column: Int, level: Int) -> Bool {
+            part.usable && part.score >= 0.71 && !part.rank.hasSuffix("王")
+                && abs(part.box.midX - first.box.midX - CGFloat(column) * dx) < dx * 0.21
+                && abs(part.box.minY - anchor - CGFloat(level) * step / px.h) < size * 0.22
+                && (0.79...1.21).contains(part.box.height / size)
+        }
+        for level in 0..<num {
+            var parts = level == 0 ? top : line(level)
+            let start = side == .right ? top.count - parts.count : 0
+            if level > 0 && (parts.isEmpty || !parts.enumerated().allSatisfy({
+                aligned($1, column: start + $0, level: level)
+            })) {
+                // 连排的花色有时会比最后一张独立数字更像“一行”。从靠头像的一侧
+                // 逐格重读，只取连续出现且字高、间距和第一行相符的牌角。
+                parts.removeAll()
+                for j in top.indices {
+                    let col = side == .right ? top.count - j - 1 : j
+                    let x = first.box.midX + CGFloat(col) * dx
+                    let y = anchor + CGFloat(level) * step / px.h
+                    let cell = CGRect(x: x - dx * 0.49, y: y - size * 0.10, width: dx * 0.99, height: size * 1.22)
+                    let row = RankReader.read(image, region: cell, custom: custom)
+                    guard row.count == 1, let hit = row.first, aligned(hit, column: col, level: level)
+                    else { break }
+                    parts.append(hit)
+                }
+                if side == .right { parts.reverse() }
+            }
+            let firstColumn = side == .right ? top.count - parts.count : 0
+            guard !parts.isEmpty, parts.count <= top.count, level == num - 1 || parts.count == top.count,
+                parts.enumerated().allSatisfy({ aligned($1, column: firstColumn + $0, level: level) })
+            else { return [] }
+            hits += parts
+        }
+        let ranks = hits.map(\.rank)
+        guard hits.count <= 20, Pack.valid(ranks), plausible(hits), ranks == Pack.ordered(ranks) else { return [] }
+        return hits
+    }
+
     private static func table(
         _ image: CGImage, _ px: TablePixels, blobs: [TablePixels.Blob],
         regions: [String: CGRect], hand: [RankHit], buttons: Buttons, custom: [Glyph]
@@ -487,11 +558,15 @@ enum TableReader {
             let area = px.norm(rect)
             // 不接受顶部摊牌、头像边缘、底部操作区或与手牌重叠的候选。
             guard area.minY > 0.09, area.height > 0.05, area.maxY < topOfHand + 0.018,
-                area.midX > 0.105, area.midX < 0.895, blob.density > 0.28,
-                !buttonBoxes.contains(where: { $0.intersects(area) })
+                area.midX > 0.105, area.midX < 0.895, blob.density > 0.28
             else { continue }
+            let stacked = buttons.layout == .compact && area.width >= 0.261 &&
+                (0.18...0.39).contains(area.minY) && abs(area.midX - 0.5) > 0.142
+                && (0.116...0.185).contains(rect.height / px.w)
             let seat: Seat
-            if area.midY > 0.41 && abs(area.midX - 0.5) < 0.15 {
+            if stacked {
+                seat = area.midX < 0.5 ? .left : .right
+            } else if area.midY > 0.41 && abs(area.midX - 0.5) < 0.15 {
                 seat = .me
             } else if area.midY < 0.5 && area.midX < 0.46 {
                 seat = .left
@@ -503,9 +578,31 @@ enum TableReader {
             guard let id = key[seat], regions[id] == nil,
                 !regions.values.contains(where: { $0.contains(CGPoint(x: area.midX, y: area.midY)) })
             else { continue }
-            var hits =
-                area.height > 0.085 && blob.density > 0.64
-                ? readRow(image, px, rect: rect, custom: custom) : []
+            if stacked {
+                let folded = wrapped(image, px, blob: blob, side: seat, custom: custom)
+                // 折行牌列外接矩形的下方留白有时会覆盖本家的“要不起”。
+                // 逐个核对实读字框，按钮覆盖任一牌角仍拒绝这手。
+                if !folded.isEmpty, !folded.contains(where: { hit in
+                    regions.values.contains { $0.intersects(hit.box) }
+                        || buttonBoxes.contains { $0.intersects(hit.box) }
+                }) {
+                    if result[seat] != nil { ambiguous.insert(seat) }
+                    result[seat] = folded
+                    continue
+                }
+            }
+            guard !buttonBoxes.contains(where: { $0.intersects(area) }) else { continue }
+            var hits = [RankHit]()
+            // 欢乐场的王炸右上角有斜标，小王插图又占去大片纸面。压缩后白纸占比
+            // 会低于普通牌，分别读两列不同颜色的 JOK，不能将其中一列当成单王。
+            if buttons.layout == .compact, seat != .me, (0.22...0.40).contains(area.minY),
+                (0.077...0.101).contains(rect.height / px.w), (1.02...1.17).contains(blob.ratio),
+                blob.density > 0.52 {
+                hits = compactRocket(px, rect: rect)
+            }
+            if hits.isEmpty, area.height > 0.085, blob.density > 0.64 {
+                hits = readRow(image, px, rect: rect, custom: custom)
+            }
             // 顺子、连对和炸弹的动效会切断白色牌纸。完整牌框识别失败时独立核对顶部牌角。
             if hits.isEmpty, seat != .me, area.minY > 0.14, area.midY < 0.48 {
                 // 烟花、花朵和扫光可能把白色牌纸连到背景。单王的识别只依赖一条竖排字形。
@@ -802,6 +899,25 @@ enum TableReader {
         let pitch = (edges.last! - rect.minX) / CGFloat(edges.count - 1)
         guard (0.18...0.46).contains(pitch / height) else { return [] }
         return zip(edges, edges.dropFirst()).allSatisfy({ abs($1 - $0 - pitch) <= 0.16 * pitch }) ? edges : []
+    }
+
+    private static func compactRocket(_ px: TablePixels, rect: CGRect) -> [RankHit] {
+        let h = rect.height
+        func column(_ start: CGFloat) -> RankHit? {
+            for offset in [0.03, 0.0, 0.055] as [CGFloat] {
+                let box = CGRect(x: rect.minX + (start + offset) * h, y: rect.minY + h * 0.025,
+                                 width: h * 0.224, height: h * 0.69)
+                if let hit = joker(px, box: box, strict: true), hit.score >= 0.74,
+                    (0.39...0.54).contains(hit.box.height * px.h / h) { return hit }
+            }
+            return nil
+        }
+        guard let red = column(0), red.rank == "大王",
+            let black = column(0.335), black.rank == "小王",
+            abs(black.box.midY - red.box.midY) * px.h < h * 0.045,
+            (0.29...0.39).contains((black.box.midX - red.box.midX) * px.w / h)
+        else { return [] }
+        return [red, black]
     }
 
     // 动效粘在牌边时，先在左上角小范围尝试几条窄带，再核对完整的竖排字形。

@@ -79,7 +79,8 @@ final class Desk: ObservableObject {
     @Published var showingPermission = false
     @Published var editingRound = false
     @Published var focusBand = "hand"
-    @Published private(set) var profile = TableProfile()
+    // 玩法默认三人叫抢；布局仍可独立识别，用户指定或载入的其他玩法优先。
+    @Published private(set) var profile = TableProfile(rules: .contest)
     @Published private(set) var presets: [TablePreset] = []
     private let presetKey = "tableLayouts.v1"
     // 首页载入的配置只交给下一次明确选择的窗口或截图。换窗时不能沿用上一次的点击区域。
@@ -140,10 +141,11 @@ final class Desk: ObservableObject {
         return e.soloLead ? [] : nil
     }
     var tableTitle: String {
+        if !live && status == "离线示例" { return "示例 · 叫分" }
         if singleWild { return "单癞子 · 参考" }
         if let unsupportedMode { return unsupportedMode + " · 仅采样" }
         let layout = lastScene?.facts.layout ?? profile.layout
-        if layout == .auto && profile.rules == .auto { return "自动适配" }
+        if layout == .auto { return profile.rules == .auto ? "自动适配" : profile.rules.label }
         let whereText = layout == .auto ? "自动" : layout == .compact ? "紧凑" : "标准"
         if profile.rules != .auto { return whereText + " · " + profile.rules.label }
         if round.isContest { return whereText + " · 叫抢" }
@@ -179,7 +181,7 @@ final class Desk: ObservableObject {
     private var sampleGeneration = 0
     private var connectionID = UUID().uuidString
     private var markSerial = 0
-    private let sampleRoot: URL
+    let sampleRoot: URL
 
     var samplingStatus: String {
         if !sampling { return "已关闭" }
@@ -208,6 +210,7 @@ final class Desk: ObservableObject {
             }
         }
         sampler = GameSampler(store: store, sessionID: connectionID, model: model)
+        sampler?.rematchPlan = plan
     }
 
     private func endSampling(_ reason: String) {
@@ -271,17 +274,37 @@ final class Desk: ObservableObject {
     @Published private(set) var savedPlans = [RematchPlan]()
     @Published var showingHistory = false
     @Published var showingRematch = false
-    private static let planKey = "rematchPlans.v1"
-    private static let selectedKey = "rematchSelection.v1"
     private let input = WindowInput()
     var sessionID: String { connectionID }
     var score: TableScore {
         if live, let game = history.current { return game.score }
         return lastScene?.buttons.score ?? TableScore()
     }
+    var visibleTotals: GameTotals {
+        let current = GameTotals(games: history.games(in: connectionID))
+        return live && current.completed > 0 ? current : GameTotals(games: history.records)
+    }
+
+    // 始终展示一个有来源的数值。手牌不完整或对手操作期间，已结束的实战数据
+    // 不冒充模型估值；没有任何历史时保留空值，不把未知显示成 0% 或 50%。
+    var indicator: (name: String, value: String, help: String) {
+        if round.phase == .end, let delta = score.changeText {
+            return ("本局得分", delta, "结算表第一行的欢乐豆变化，万位按原始显示精度保留")
+        }
+        if let value = estimate { return ("估算胜率", value, "DouZero WP 对当前建议动作的本方胜率估计") }
+        if let value = priorEstimate { return ("上手估计", value, "上次已确认动作的估计值，尚未评估新一手") }
+        let local = GameTotals(games: history.games(in: connectionID))
+        if live && local.completed > 0 { return ("本次胜率", local.rate, local.summary) }
+        let all = GameTotals(games: history.records)
+        if all.completed > 0 { return ("累计胜率", all.rate, all.summary) }
+        if let points = score.balance { return ("当前余额", points, "游戏底栏显示的欢乐豆余额") }
+        if let level = score.multiplier { return ("当前倍数", "×" + String(level), "游戏底栏已确认的倍数") }
+        return ("累计胜率", "—", "首局结束或模型给出估计后显示")
+    }
+
     var canRematch: Bool {
         live && !paused && !warming && unsupportedMode == nil && !singleWild && !editingRound
-            && !showingPermission && !showingRematch && plan.valid
+            && !showingPermission && !showingRematch && plan.valid && plan.steps > 0
     }
     var acceptingInput: Bool { automatic || rematch.enabled }
 
@@ -1078,7 +1101,7 @@ final class Desk: ObservableObject {
                 followRematch(in: scene, frame: frame, capture: capture)
                 show(outcome + rematch.message)
             } else {
-                show(outcome + "等待新一轮叫分")
+                show(outcome + "等待下一局")
             }
             return
         } else if let recovered {
@@ -1257,12 +1280,9 @@ final class Desk: ObservableObject {
     init(sampleRoot: URL = SampleStore.defaultRoot) {
         self.sampleRoot = sampleRoot
         history = GameHistory(samples: sampleRoot)
-        if let data = UserDefaults.standard.data(forKey: Self.planKey),
-            let list = try? JSONDecoder().decode([RematchPlan].self, from: data) {
-            savedPlans = Array(list.filter(\.valid).prefix(16))
-            if let id = UserDefaults.standard.string(forKey: Self.selectedKey),
-               let chosen = savedPlans.first(where: { $0.id.uuidString == id }) { plan = chosen }
-        }
+        let library = RematchLibrary.load()
+        savedPlans = library.0
+        plan = library.1
         if let data = UserDefaults.standard.data(forKey: presetKey),
             let all = try? JSONDecoder().decode([TablePreset].self, from: data)
         {
@@ -1404,11 +1424,10 @@ final class Desk: ObservableObject {
 
     func showExample() {
         guard !live, let example = Bundle.main.url(forResource: "opening", withExtension: "png") else { return }
-        open(example)
-        status = "离线示例"
+        open(example, example: true)
     }
 
-    func open(_ url: URL) {
+    func open(_ url: URL, example: Bool = false) {
         guard let frame = Photo.decode(url) else {
             let alert = NSAlert()
             alert.messageText = "无法打开图片"
@@ -1418,7 +1437,7 @@ final class Desk: ObservableObject {
         }
         stop()
         usePendingAreas()
-        status = "截图 · " + url.lastPathComponent
+        status = example ? "离线示例" : "截图 · " + url.lastPathComponent
         mostRecent = frame
         image = frame
         request()
@@ -1493,7 +1512,8 @@ final class Desk: ObservableObject {
         let token = epoch
         let capture = live ? (feed.captureTime(of: frame) ?? now) : now
         let areas = regions
-        let configuration = profile
+        // 内置示例是自绘叫分局，不能为展示它而改变下次真实连接的玩法选择。
+        let configuration = !live && status == "离线示例" ? TableProfile(rules: .score) : profile
         let expected = round.remaining[.me]
         let knownHand = round.hand
         let baseline = round
@@ -1564,12 +1584,11 @@ extension Desk {
     }
 
     func saveRematch(_ config: RematchPlan) {
-        guard config.valid else { return }
+        guard config.valid, !savedPlans.contains(where: { $0.id != config.id && $0.name == config.name }) else { return }
         if rematch.enabled { setRematch(false) }
         plan = config
         savedPlans.removeAll { $0.id == config.id || $0.name == config.name }
         savedPlans.insert(config, at: 0)
-        savedPlans = Array(savedPlans.prefix(16))
         persistRematchPlans()
     }
 
@@ -1581,10 +1600,8 @@ extension Desk {
     }
 
     private func persistRematchPlans() {
-        if let data = try? JSONEncoder().encode(savedPlans) {
-            UserDefaults.standard.set(data, forKey: Self.planKey)
-            UserDefaults.standard.set(plan.id.uuidString, forKey: Self.selectedKey)
-        }
+        RematchLibrary.save(savedPlans, selected: plan)
+        sampler?.rematchPlan = plan
     }
 
     func setRematch(_ enable: Bool) {
@@ -1621,7 +1638,14 @@ extension Desk {
             rematch.discardEvidence()
             return
         }
-        let hits = RematchReader.hits(plan: plan, frame: frame, scene: scene)
+        let result = RematchReader.scan(plan: plan, frame: frame, scene: scene,
+                                        verifiedEnd: history.current?.ended != nil)
+        if let obstruction = result.message {
+            if rematch.message != obstruction { sampler?.event("rematch_blocked", reason: obstruction) }
+            rematch.pauseForOverlay(obstruction)
+            return
+        }
+        let hits = result.hits
         guard let hit = rematch.candidate(hits, plan: plan, captured: capture, now: now) else {
             if !hits.isEmpty && !rematch.pending { refresh() }
             return
@@ -1633,7 +1657,7 @@ extension Desk {
         }
         switch input.click(hit.point, frame: frame, delivery: plan.delivery) {
         case .posted:
-            rematch.posted(hit, at: now)
+            rematch.posted(hit, plan: plan, at: now)
             sampler?.nextGame(hit)
             receipt = rematch.message
             refresh()

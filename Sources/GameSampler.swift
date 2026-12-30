@@ -15,6 +15,7 @@ final class GameSampler {
     }
 
     var model: PlayModel
+    var rematchPlan = RematchPlan()
     private let store: SampleStore
     private let sessionID: String
     private var gameID = ""
@@ -30,6 +31,7 @@ final class GameSampler {
     private var sawSettlement = false
     private var savedScore = false
     private var savedNext = false
+    private var savedDialogs = Set<String>()
     private var endCaptures = 0
     private var firstResultAt: TimeInterval?
     private var currentStable = false
@@ -84,6 +86,7 @@ final class GameSampler {
         sawSettlement = false
         savedScore = false
         savedNext = false
+        savedDialogs.removeAll()
         endCaptures = 0
         firstResultAt = nil
         lastSavedTime = -Double.infinity
@@ -147,7 +150,14 @@ final class GameSampler {
             image: image, scene: scene, regions: regions, stable: stable, automatic: automatic,
             captured: capture, recognized: now, id: nil)
         guard active else { return }
-        let hasNext = scene.buttons.words.contains { RematchReader.names.contains(TableProfile.compact($0.text)) }
+        // 先出结算表、再盖弹窗时，分数和入口可能早已保存。每种弹窗各保留一张，
+        // 不依赖是否启用续盘或允许处理该弹窗，也不为采样投递任何输入。
+        let dialog = after.phase == .end ? scene.buttons.settlementDialog : nil
+        let newDialog = dialog.map { !savedDialogs.contains($0) } ?? false
+        let hasNext = e.settlement && !savedNext
+            && RematchReader.scan(plan: rematchPlan, frame: image, scene: scene).hits.contains {
+                $0.step?.entry != false
+            }
         let gotScore = scene.buttons.score.change != nil
         // 先出现胜负动画，随后才有本人分数和继续按钮。保留这三个阶段的第一帧，
         // 并对未出分数的结算页限次补采，不能在停留数分钟时录满磁盘。
@@ -155,10 +165,14 @@ final class GameSampler {
             && endCaptures < 4 && now - lastSavedTime >= 1.0 && now - (firstResultAt ?? now) < 7
             && (!savedScore || !savedNext)
         if before.phase == .end && !newDeal {
-            guard e.settlement, !sawSettlement || (hasNext && !savedNext) || (gotScore && !savedScore) || followup
+            guard newDialog || (e.settlement && (!sawSettlement || hasNext || (gotScore && !savedScore) || followup))
             else { return }
         }
         var reasons = [String]()
+        if newDialog, let dialog {
+            savedDialogs.insert(dialog)
+            reasons += ["settlement_dialog", "dialog_" + dialog]
+        }
         if frameCount == 0 { reasons.append("start") }
         if e.settlement && !sawSettlement {
             reasons.append("settlement")
@@ -196,7 +210,7 @@ final class GameSampler {
         let newProblem = stable && !problem.isEmpty && problem != lastConflict
         if newProblem { reasons.append("conflict") }
         if stable { lastConflict = problem }
-        if visible && !reasons.isEmpty {
+        if (visible || newDialog) && !reasons.isEmpty {
             if scene.previewOnly { reasons.append("ocr_warmup") }
             save(reasons)
         }
@@ -269,7 +283,8 @@ final class GameSampler {
     // 续盘点击不使用出牌动作编号，避免错记成上一手的重试或下一局的出牌。
     func nextGame(_ hit: RematchHit) {
         guard let id = save(["rematch"]) else { return }
-        var event = row("rematch_click", frame: id)
+        let type = hit.step?.entry == false ? "rematch_dialog" : "rematch_click"
+        var event = row(type, frame: id)
         event.point = [hit.point.x, hit.point.y]
         event.index = hit.index
         event.action = hit.name

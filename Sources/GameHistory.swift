@@ -52,6 +52,7 @@ struct GameTotals {
     var rate: String {
         completed == 0 ? "—" : String(format: "%.1f%%", Double(wins) * 100 / Double(completed))
     }
+    var approximate: Bool { games.contains { $0.result.decided && $0.score.abbreviation != nil } }
     var changes: [Int] { games.filter { $0.result.decided }.compactMap(\.score.change) }
     var summary: String { "\(wins) 胜 \(losses) 负 · \(rate)" }
 }
@@ -203,6 +204,7 @@ final class GameHistory: ObservableObject {
             if let n = score.change, game.result.decided, e.settlement {
                 if let old = game.score.change, old != n { conflicting = true }
                 game.score.change = n
+                game.score.abbreviation = score.abbreviation
                 game.score.base = score.base
                 game.score.multiplier = score.multiplier
                 game.score.hasColumns = true
@@ -212,6 +214,7 @@ final class GameHistory: ObservableObject {
         if conflicting {
             game.result = .unknown
             game.score.change = nil
+            game.score.abbreviation = nil
         }
         // 零余量、胜负动画、结算数字可以分几次抵达，同一 ID 原位补全。
         current = game

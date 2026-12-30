@@ -73,6 +73,7 @@ struct Evidence: Equatable {
         rowEnabled = buttons.rowEnabled || !enabled.isEmpty
         forcedPass = buttons.forcedPass
         soloLead = buttons.offered == [.play] && buttons.rowEnabled && buttons.clockVisible
+            && (buttons.layout != .compact || (buttons.targets[.play]?.midX ?? 1) < 0.645)
         managed = buttons.managed
         coveredDouble = buttons.coveredDouble
         offered = buttons.offered.union(enabled)

@@ -61,7 +61,7 @@ struct HistoryPanel: View {
                 metric("实际胜率", total.rate, "已确认 \(total.completed) 局", primary: true)
                 metric("胜负", "\(total.wins) 胜 \(total.losses) 负", "流局 \(rows.filter { $0.result == .draw }.count) 局")
                 metric("续盘局数", "\(rows.filter(\.continued).count)", "待确认或中断 \(rows.filter { $0.result == .unknown || $0.result == .interrupted }.count) 局")
-                metric("已读欢乐豆净变化", total.changes.isEmpty ? "—" : signed(total.changes.reduce(0, +)),
+                metric("已读欢乐豆净变化", total.changes.isEmpty ? "—" : (total.approximate ? "≈ " : "") + signed(total.changes.reduce(0, +)),
                        "有结算数字 \(total.changes.count) 局")
             }
             VStack(spacing: 0) {
@@ -90,7 +90,7 @@ struct HistoryPanel: View {
             if !history.error.isEmpty || !failure.isEmpty {
                 Text(history.error.isEmpty ? failure : history.error).font(.caption).foregroundStyle(Felt.vermilion)
             }
-            Text("胜率仅统计已确认胜负的对局。回读为客户端已确认的提交数 / 总提交数。未读到结算时显示 —，余额变化不计入净变化。")
+            Text("胜率仅统计已确认胜负的对局。回读为客户端已确认的提交数 / 总提交数。未读到结算显示 —，含“万”的净变化为近似值。")
                 .font(.system(size: 11)).foregroundStyle(Felt.slate).fixedSize(horizontal: false, vertical: true)
         }.padding(22).frame(width: 764, height: 503).foregroundStyle(Felt.ink).background(Felt.paper)
     }
@@ -109,7 +109,7 @@ struct HistoryPanel: View {
     private func values(_ g: GameRecord) -> [String] {
         let date = g.started.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
         return [date, g.source, g.role, g.modelLabel, g.result.title, g.score.multiplier.map(String.init) ?? "—",
-                g.score.change.map(signed) ?? "—", g.submissions == 0 ? "—" : "\(g.confirmed)/\(g.submissions)",
+                g.score.changeText ?? "—", g.submissions == 0 ? "—" : "\(g.confirmed)/\(g.submissions)",
                 "\(g.recovered)"]
     }
     private func line(_ values: [String], game: GameRecord?) -> some View {
@@ -133,7 +133,7 @@ struct HistoryPanel: View {
         panel.allowedContentTypes = [.commaSeparatedText]
         panel.nameFieldStringValue = "DouKing-战绩.csv"
         guard panel.runModal() == .OK, let file = panel.url else { return }
-        var lines = ["时间,来源,身份,出牌模型,结果,倍数,欢乐豆变化,回读,补记,底分,最长提交秒数,自动操作"]
+        var lines = ["时间,来源,身份,出牌模型,结果,倍数,欢乐豆变化,回读,补记,底分,最长提交秒数,自动操作,欢乐豆精度"]
         for game in rows {
             var cells = values(game)
             cells[0] = game.started.ISO8601Format()
@@ -142,6 +142,7 @@ struct HistoryPanel: View {
             cells.append(game.score.base.map(String.init) ?? "")
             cells.append(game.seconds.map { String(format: "%.2f", $0) } ?? "")
             cells.append(game.automatic ? "是" : "否")
+            cells.append(game.score.change == nil ? "未读到" : (game.score.abbreviation.map { "近似 · " + $0 } ?? "整数"))
             lines.append(cells.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(separator: ","))
         }
         do { try ("\u{feff}" + lines.joined(separator: "\r\n")).write(to: file, atomically: true, encoding: .utf8) }
