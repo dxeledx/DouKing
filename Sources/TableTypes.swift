@@ -17,11 +17,16 @@ struct Word {
 
 enum Command: Hashable {
     case bid(Int)
+    case choice(TableChoice, Int)
     case double(Int)
     case play, pass
 }
 
 struct Buttons {
+    var layout = TableLayout.classic
+    var rules = RuleChoice.auto
+    var declarations = [Declaration]()
+    var blocked = false
     var targets: [Command: CGRect] = [:]
     var offered: Set<Command> = []
     var rowEnabled = false

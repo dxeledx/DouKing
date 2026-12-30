@@ -9,11 +9,14 @@ struct RoundDraft {
     var bottom: String
     var doubles: String
     var plays: String
+    private let source: RoundState
 
     init(original: RoundState, visibleHand: [String], visibleBottom: [String]) {
+        source = original
         let fresh = original.first == nil
         first = original.first
-        mode = fresh && visibleBottom.count == 3 ? "pure" : original.mode
+        mode =
+            fresh && visibleBottom.count == 3 ? "pure" : original.mode == "auction" ? "bid123" : original.mode
         hand = Pack.display(fresh ? visibleHand : original.hand)
         bids = original.bids.map(String.init).joined(separator: " ")
         bottom = Pack.display(fresh && visibleBottom.count == 3 ? visibleBottom : original.bottom)
@@ -110,6 +113,12 @@ struct RoundDraft {
             }
         }
         guard state.hand == Pack.ordered(current) else { throw RoundError("重放后的手牌与当前手牌不符") }
+        // 补录的是地主确定后的出牌时，仍保留原桌的叫抢和同时加倍宣告。
+        if mode == "pure", source.mode == mode, source.landlord == state.landlord, source.bottom == state.bottom
+        {
+            state.declarations = source.declarations
+            if moves.isEmpty && source.offer == .stake { state.offer = .stake }
+        }
         return state
     }
 }

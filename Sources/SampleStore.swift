@@ -10,6 +10,7 @@ extension Seat {
 extension Command {
     var sampleName: String {
         switch self {
+        case .choice(let k, let v): return k.rawValue + "_" + String(v)
         case .bid(let v): return "bid_\(v)"
         case .double(let v): return "double_\(v)"
         case .pass: return "pass"
@@ -38,6 +39,11 @@ struct SampleHit: Encodable {
 }
 
 struct SampleScene: Encodable {
+    let layout, layoutPreference, rules: String
+    let unsupportedMode: String?
+    let board: [CGFloat]
+    let declarations: [Declaration]
+    let blocked: Bool
     let hand, bottom: [SampleHit]
     let played: [String: [SampleHit]]
     let remaining, bids, doubles: [String: Int]
@@ -54,6 +60,13 @@ struct SampleScene: Encodable {
 
     init(_ scene: Scene, regions areas: [String: CGRect]) {
         let e = scene.facts
+        board = scene.space.frame.sampleBox
+        layout = e.layout.rawValue
+        layoutPreference = scene.layoutPreference.rawValue
+        unsupportedMode = e.unsupportedMode
+        rules = e.rules.rawValue
+        declarations = e.declarations
+        blocked = scene.buttons.blocked
         // 保留识别器给出的原始顺序和框，不能用记牌器排序后的列表覆盖训练素材。
         hand = scene.hand.map(SampleHit.init)
         bottom = scene.table.bottom.map(SampleHit.init)
@@ -85,6 +98,8 @@ struct SampleScene: Encodable {
 }
 
 struct SampleRound: Encodable {
+    let offer: TableChoice?
+    let declarations: [Declaration]
     let mode, stage: String
     let first, landlord, next: String?
     let initial, bottom, hand: [String]
@@ -106,6 +121,8 @@ struct SampleRound: Encodable {
     let finishBadge: String?
 
     init(_ state: RoundState) {
+        offer = state.offer
+        declarations = state.declarations
         mode = state.mode
         stage = state.stage
         first = state.first?.sampleName

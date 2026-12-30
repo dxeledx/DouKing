@@ -150,6 +150,7 @@ struct HandSelection {
     }
 
     private static func measure(_ image: CGImage, _ hand: [RankHit]) -> Row? {
+        guard !hand.isEmpty else { return nil }
         let w = image.width
         let h = image.height
         let size = CGSize(width: w, height: h)

@@ -26,7 +26,7 @@ final class Desk: ObservableObject {
     private let feed = WindowFeed()
     private var mostRecent: CGImage?
     private let queue = DispatchQueue(label: "local.douking.recognize", qos: .userInitiated)
-    private let scanCache = HandCache()
+    private var scanCache = HandCache()
     private var processing = false, pending = false
     private var epoch = 0
     private let memoryKey = "cardGlyphsV1"
@@ -34,7 +34,7 @@ final class Desk: ObservableObject {
 
     @Published var round = RoundState()
     @Published var advice = ""
-    @Published var detail = "从叫分前连接，自动识别并记牌"
+    @Published var detail = "从叫分或叫抢前连接，自动识别并记牌"
     @Published var automatic = false
     @Published private(set) var route =
         InputRoute(rawValue: UserDefaults.standard.string(forKey: "clickRoute") ?? "") ?? .background
@@ -43,6 +43,88 @@ final class Desk: ObservableObject {
     @Published var showingPermission = false
     @Published var editingRound = false
     @Published var focusBand = "hand"
+    @Published private(set) var profile = TableProfile()
+    @Published private(set) var presets: [TablePreset] = []
+    private let presetKey = "tableLayouts.v1"
+    // 首页载入的配置只交给下一次明确选择的窗口或截图。换窗时不能沿用上一次的点击区域。
+    private var nextAreas: [String: CGRect]?
+    private func usePendingAreas() {
+        if let nextAreas { regions = nextAreas }
+        nextAreas = nil
+    }
+    func savePreset(_ name: String) {
+        let label = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+        let preset = TablePreset(name: label, profile: profile, areas: regions)
+        guard preset.valid else { return }
+        presets.removeAll { $0.name == label }
+        presets.insert(preset, at: 0)
+        persistPresets()
+    }
+    func removePreset(_ preset: TablePreset) {
+        presets.removeAll { $0.id == preset.id }
+        persistPresets()
+    }
+    private func persistPresets() {
+        if let data = try? JSONEncoder().encode(presets) { UserDefaults.standard.set(data, forKey: presetKey) }
+    }
+    func applyPreset(_ preset: TablePreset) {
+        guard preset.valid else { return }
+        resetRound()
+        profile = preset.profile
+        regions = preset.areas
+        nextAreas = !live && image == nil ? regions : nil
+        epoch += 1
+        focusBand = "hand"
+        lastScene = nil
+        cards = []
+        request()
+        refresh()
+    }
+    @Published private(set) var boardRect = TableSpace.unit
+    @Published private(set) var unsupportedMode: String?
+    @Published private(set) var wildRank: String = ""
+    var singleWild: Bool {
+        if let unsupportedMode { return ["癞子", "赖子", "单癞子"].contains(unsupportedMode) }
+        return profile.rules == .singleWild
+    }
+    func chooseWild(_ value: String) {
+        guard singleWild, value.isEmpty || Pack.ranks.dropFirst(2).contains(value) else { return }
+        wildRank = value
+        sampler?.event("wild_rank", reason: value)
+    }
+    // 这里只读本帧，癞子牌面可能表示替代后的点数，不能送入普通局历史或自动操作。
+    var visibleRival: [String]? {
+        guard let e = lastScene?.facts, e.playing, !e.settlement, !e.managed, !e.dragging,
+            e.rowEnabled, e.turn == .me
+        else { return nil }
+        if e.enabled.contains(.pass) {
+            if let move = e.played[.left], !move.isEmpty { return move }
+            if e.played[.left] == [], let move = e.played[.right], !move.isEmpty { return move }
+        }
+        return e.soloLead ? [] : nil
+    }
+    var tableTitle: String {
+        if singleWild { return "单癞子 · 参考" }
+        if let unsupportedMode { return unsupportedMode + " · 仅采样" }
+        let layout = lastScene?.facts.layout ?? profile.layout
+        if layout == .auto && profile.rules == .auto { return "自动适配" }
+        let whereText = layout == .auto ? "自动" : layout == .compact ? "紧凑" : "标准"
+        if profile.rules != .auto { return whereText + " · " + profile.rules.label }
+        if round.isContest { return whereText + " · 叫抢" }
+        if round.mode == "pure" || round.mode == "snapshot" { return whereText + " · 出牌" }
+        return whereText + (round.first == nil ? " · 自动" : " · 叫分")
+    }
+    func configure(_ new: TableProfile) {
+        guard new != profile else { return }
+        // 主动改规则时作废当前坐标和模型请求，不能将另一套规则下的建议带过来。
+        resetRound()
+        profile = new
+        epoch += 1
+        lastScene = nil
+        cards = []
+        request()
+        refresh()
+    }
     @Published var regions: [String: CGRect] = [:]
     @Published var overlay: [CGRect] = []
     @Published var controls: [CGRect] = []
@@ -159,6 +241,7 @@ final class Desk: ObservableObject {
     private var submittedScene: Scene?
     private var pendingTime: TimeInterval = 0
     private var actionTime: TimeInterval = 0
+    private var requestedAt: TimeInterval = 0
     private var lastSelectionTime: TimeInterval = 0
     private var clockMove = false
     private var key: MoveRequest?
@@ -210,7 +293,7 @@ final class Desk: ObservableObject {
     }
 
     var secondsLeft: Int? {
-        guard live, !paused, round.phase == .play, let scene = lastScene, scene.facts.playing,
+        guard live, !paused, let scene = lastScene, scene.facts.myControls, round.next == .me,
             !scene.facts.managed, !scene.facts.settlement
         else { return nil }
         return scene.buttons.secondsLeft
@@ -221,6 +304,7 @@ final class Desk: ObservableObject {
         if paused { return "已定格" }
         if !live && image == nil { return "等待连接" }
         if warming { return cards.isEmpty ? "正在准备识别" : "手牌预览 · \(cards.count) 张" }
+        if let unsupportedMode { return unsupportedMode + " · 仅采样" }
         if round.phase == .end {
             if round.bids == [0, 0, 0] { return "本局流局" }
             if let side = round.finisher {
@@ -238,6 +322,7 @@ final class Desk: ObservableObject {
         if !rulesFailure.isEmpty { return "正在重新决策" }
         if key != nil { return "Max 计算中" }
         if round.phase == .waiting && cards.count == 17 { return "起手牌已识别" }
+        if round.mode == "auction" && round.offer == nil { return "等待定地主" }
         if round.phase == .reveal { return "正在读底牌" }
         if let s = round.next { return s == .me ? "轮到我" : s.label + "行动中" }
         return "正在识别牌桌"
@@ -325,6 +410,14 @@ final class Desk: ObservableObject {
             return
         }
         guard live, !paused, !editingRound, !showingPermission else { return }
+        guard !singleWild else {
+            detail = "单癞子仅提供牌型参考"
+            return
+        }
+        if let unsupportedMode {
+            detail = unsupportedMode + "规则未核实，继续采样"
+            return
+        }
         updateAccess()
         guard !warming else {
             detail = "等待文字识别预热完成后再开启"
@@ -352,6 +445,8 @@ final class Desk: ObservableObject {
     }
 
     func resetRound() {
+        unsupportedMode = nil
+        wildRank = ""
         turnClock = TurnClock()
         heldTurn = nil
         cancelInFlight = false
@@ -432,9 +527,15 @@ final class Desk: ObservableObject {
     }
 
     private func restoredDetail(_ request: MoveRequest) -> String? {
-        guard request.snapshot != nil || request.alternatives != nil else { return nil }
+        if let choice = TableChoice(rawValue: request.mode) {
+            let basis = choice == .stake ? "普通加倍估计 · 不使用道具" : "Max 叫分模型估计"
+            return basis + (automatic ? " · 自动操作" : " · 仅建议")
+        }
+        guard request.snapshot != nil || request.alternatives != nil || request.mode == "partial" else {
+            return nil
+        }
         let next = automatic ? "继续自动操作" : "仅建议"
-        let basis = request.snapshot != nil ? "已按当前牌面恢复" : "已续接 · 点数未明"
+        let basis = request.bottom.isEmpty ? "底牌未读全" : request.snapshot != nil ? "已按当前牌面恢复" : "已续接 · 点数未明"
         if let reply = action?.reply, let votes = reply.votes, let total = reply.scenarios {
             if votes == 0 { return "无法确认能压住，选择不出 · " + next }
             return "\(basis) · \(total) 组估计中 \(votes) 组支持 · " + next
@@ -446,6 +547,8 @@ final class Desk: ObservableObject {
         guard key != request || (!rulesFailure.isEmpty && now >= retryAfter) else { return }
         invalidateAdvice()
         key = request
+        requestedAt = now
+        let budget = round.phase == .play ? secondsLeft : nil
         let token = modelSerial
         sampler?.request(request, token: token)
         if let resume = request.snapshot {
@@ -456,7 +559,7 @@ final class Desk: ObservableObject {
             show("Max 正在重放公开记录并搜索…")
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let reply = MaxEngine.shared.run(request)
+            let reply = MaxEngine.shared.run(request, secondsLeft: budget)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let stale = token != self.modelSerial || self.round.request != request
@@ -475,8 +578,6 @@ final class Desk: ObservableObject {
                 self.action = ConfirmedAction(self.round, reply)
                 if let detail = self.restoredDetail(request) {
                     self.show(detail)
-                } else if request.mode == "partial" {
-                    self.show(reply.consensus == true ? "底牌未读全 · 三组估计一致" : "底牌候选有分歧，仅显示建议")
                 } else {
                     self.show(self.automatic ? "按最新画面执行" : "仅建议 · 已核对本家手牌与公开记录")
                 }
@@ -502,7 +603,7 @@ final class Desk: ObservableObject {
         }
         guard live, !paused, pendingMove == nil, round.phase == .play, input.ready, input.canUse(frame),
             now - capture < 0.95, let prior, !scene.previewOnly, !prior.previewOnly,
-            scene.dimensions == prior.dimensions,
+            scene.dimensions == prior.dimensions, scene.space == prior.space,
             scene.facts.managed, prior.facts.managed, !scene.facts.settlement, !prior.facts.settlement,
             !scene.hand.isEmpty, scene.facts.hand == prior.facts.hand,
             scene.facts.issue.isEmpty, prior.facts.issue.isEmpty,
@@ -537,7 +638,7 @@ final class Desk: ObservableObject {
         guard live, automatic, !paused, pendingMove == nil, heldTurn == nil, !cancelInFlight, !touched,
             input.ready, input.canUse(frame), let stamp = feed.captureTime(of: frame),
             now - stamp < 0.95, turnClock.permitsPass(scene, prior: prior, state: round),
-            let box = scene.buttons.targets[.pass], (0.14...0.66).contains(box.midX),
+            let box = scene.buttons.targets[.pass], (0.14...0.66).contains(scene.space.inside(box).midX),
             box.midY < (scene.hand.map(\.box.minY).min() ?? 0)
         else { return false }
         let point = CGPoint(x: box.midX, y: box.midY)
@@ -589,8 +690,11 @@ final class Desk: ObservableObject {
     // 只有 Max 一直没有结果，或选牌长时间没有进展时才启用。每次轮到自己至多
     // 切换一次，后续仍由同一套选牌、确认和窗口投递流程执行。
     private func protectTurn(_ scene: Scene, prior: Scene?, frame: CGImage, capture: TimeInterval) -> Bool {
+        // 新一轮刚发出请求时，先给搜索一个完整的响应窗口。即将归零或已经久等时仍立即兜底。
+        let critical = (scene.buttons.secondsLeft ?? 31) <= 2 || turnClock.elapsed >= 7
         guard live, automatic, !clockMove, pendingMove == nil, input.ready, input.canUse(frame),
             now - capture < 0.95,
+            critical || now - requestedAt >= 0.75,
             action == nil || now - max(actionTime, lastSelectionTime) >= 2.5,
             let reply = turnClock.lastChance(frame, scene: scene, prior: prior, state: round),
             action?.reply.cards != reply.cards
@@ -611,11 +715,43 @@ final class Desk: ObservableObject {
         lastTime = now
         image = frame
         cards = scene.hand
+        boardRect = scene.space.frame
         overlay = scene.marks
         controls = Array(scene.buttons.targets.values)
         detectedBottom = scene.facts.bottom
         lastScene = scene
         let e = scene.facts
+        if !scene.previewOnly {
+            if let restricted = e.unsupportedMode {
+                if unsupportedMode != restricted {
+                    disarm(restricted + "暂不执行普通局动作")
+                    invalidateAdvice()
+                    pendingMove = nil
+                    observer = RoundObserver()
+                    round = observer.round
+                    unsupportedMode = restricted
+                }
+            }
+            if unsupportedMode != nil {
+                if !paused { sample(scene, frame, capture, stable: previous?.matches(scene) == true) }
+                previous = scene
+                readout = [Seat.left, .right].compactMap { seat in
+                    guard let row = e.played[seat] else { return nil }
+                    return seat.label + " " + (row.isEmpty ? "不出" : Pack.display(row))
+                }.joined(separator: "   ·   ")
+                note = singleWild ? "单癞子 · 仅供核对，不自动点击" : "保留牌面和采样，不套用普通场规则"
+                detail = "切换到普通场后可重置或重新选窗"
+                if e.settlement {
+                    unsupportedMode = nil
+                    wildRank = ""
+                    if !paused {
+                        sampler?.finish("settlement")
+                        recording = false
+                    }
+                }
+                return
+            }
+        }
         if scene.previewOnly {
             // 缺少按钮和气泡时只预览、采样，不向正式牌史写入猜测的动作。
             note = Self.hint(scene.hand, manual: regions["hand"] != nil)
@@ -639,6 +775,9 @@ final class Desk: ObservableObject {
             if passed { invalidateAdvice() }
         }
         readout = [Seat.left, .me, .right].compactMap { s -> String? in
+            if let e = e.declarations.last(where: { $0.seat == s }), e.choice != .stake || round.plays.isEmpty {
+                return s.label + " " + e.text
+            }
             if let b = e.bids[s] { return s.label + (b == 0 ? "不叫" : "叫\(b)分") }
             if let d = e.doubles[s] { return s.label + (d == 0 ? "不加倍" : "加倍") }
             guard let move = e.played[s] else { return nil }
@@ -659,7 +798,7 @@ final class Desk: ObservableObject {
             else {
                 sample(scene, frame, capture, stable: stable)
                 if guardPass(scene, prior: prior, frame: frame) { return }
-                hold("等待同一手牌或余量确认", obstruction: true)
+                hold(observer.waitingReason(e), obstruction: true)
                 refresh()
                 return
             }
@@ -682,7 +821,7 @@ final class Desk: ObservableObject {
         // 记录同一帧造成的真实状态变化后，再清理等待确认的点击及旧模型请求。
         let block = observer.block(e)
         let mismatch = block.flatMap { value in
-            ["不符", "缺失", "冲突", "漏记", "未读清", "手牌点数", "正在核对本家", "少了", "补记", "正在核对上一手"].contains(
+            ["不符", "缺失", "冲突", "漏记", "未读清", "手牌点数", "正在核对本家", "余量减少", "补记", "正在核对上一手"].contains(
                 where: value.contains) ? value : nil
         }
         sample(scene, frame, capture, stable: stable, conflict: mismatch)
@@ -735,7 +874,7 @@ final class Desk: ObservableObject {
             // 两次快照都可能只有一手跟牌。对方余量已减少时，即使本家未减牌，机会也已经换过。
             if held.phase == round.phase && held.next == round.next && held.hand == round.hand
                 && held.remaining == round.remaining && held.plays.count == round.plays.count
-                && held.bids == round.bids && held.doubles == round.doubles
+                && held.bids == round.bids && held.doubles == round.doubles && held.offer == round.offer
             {
                 hold("本手未获确认，不重复提交；轮次变化后自动续接")
                 refresh()
@@ -788,12 +927,8 @@ final class Desk: ObservableObject {
             show("本场不加倍无需点击，倒计时后自动翻底")
             return
         }
-        if round.missingBottom && action?.reply.consensus != true {
-            hold("底牌候选有分歧，仅显示建议。可直接框选顶部三张底牌")
-            return
-        }
         guard automatic else {
-            show(restoredDetail(request) ?? (round.missingBottom ? "仅建议 · 底牌未读全，三组估计一致" : "仅建议 · 已核对本家手牌与公开记录"))
+            show(restoredDetail(request) ?? "仅建议 · 已核对本家手牌与公开记录")
             return
         }
         guard input.ready else {
@@ -812,7 +947,7 @@ final class Desk: ObservableObject {
             refresh()
             return
         }
-        guard e.rowEnabled, scene.hand.allSatisfy({ $0.box.minY >= 0.54 && $0.usable }) else {
+        guard e.rowEnabled, scene.localHand.allSatisfy({ $0.box.minY >= 0.54 && $0.usable }) else {
             hold("正在重新定位手牌和按钮", obstruction: true)
             refresh()
             return
@@ -874,6 +1009,11 @@ final class Desk: ObservableObject {
 
     init(sampleRoot: URL = SampleStore.defaultRoot) {
         self.sampleRoot = sampleRoot
+        if let data = UserDefaults.standard.data(forKey: presetKey),
+            let all = try? JSONDecoder().decode([TablePreset].self, from: data)
+        {
+            presets = all.filter(\.valid)
+        }
         input.onStop = { [weak self] reason in self?.disarm(reason) }
         // 预热可能触发系统首次编译，不能占用处理实时牌面的串行队列。
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -912,10 +1052,11 @@ final class Desk: ObservableObject {
             self.live = sharing
             // 连线标志生效后再启动采样，避免首次选窗被当成离线截图。
             if sharing {
+                self.usePendingAreas()
                 self.installMonitor()
                 self.startSampling()
             }
-            self.detail = sharing ? "等待首帧" : "从叫分前连接，自动识别并记牌"
+            self.detail = sharing ? "等待首帧" : "从叫分或叫抢前连接，自动识别并记牌"
         }
         feed.onFrameGap = { [weak self] in
             guard let self, self.live, !self.paused else { return }
@@ -944,11 +1085,14 @@ final class Desk: ObservableObject {
     }
 
     private func reset() {
+        // 断开或换窗后立即释放前一张牌桌的像素，不把旧识别状态带到新来源。
+        scanCache = HandCache()
         skipped.removeAll()
         receipt = ""
         epoch += 1
         previous = nil
         lastScene = nil
+        boardRect = TableSpace.unit
         overlay = []
         controls = []
         detectedBottom = []
@@ -1011,6 +1155,7 @@ final class Desk: ObservableObject {
             return
         }
         stop()
+        usePendingAreas()
         status = "截图 · " + url.lastPathComponent
         mostRecent = frame
         image = frame
@@ -1037,6 +1182,11 @@ final class Desk: ObservableObject {
     func setRegion(_ box: CGRect?) {
         disarm()
         previous = nil
+        if focusBand == "board" {
+            // 先前的子区域属于旧的窗口坐标系，重新框选整桌后统一重新识别。
+            regions.removeAll()
+            resetRound()
+        }
         regions[focusBand] = box
         epoch += 1
         cards = []
@@ -1081,6 +1231,7 @@ final class Desk: ObservableObject {
         let token = epoch
         let capture = live ? (feed.captureTime(of: frame) ?? now) : now
         let areas = regions
+        let configuration = profile
         let expected = round.remaining[.me]
         let knownHand = round.hand
         let baseline = round
@@ -1091,14 +1242,22 @@ final class Desk: ObservableObject {
         let previewOnly = warming
         processing = true
         let cache = scanCache
+        let freshStream = live && !paused && !previewOnly
         queue.async { [weak self] in
             let scene = autoreleasepool {
-                Scene.read(
-                    frame, regions: areas, custom: learned, expected: expected, cache: cache, revision: token,
-                    knownHand: knownHand, previewOnly: previewOnly)
+                func scan() -> Scene {
+                    Scene.read(
+                        frame, regions: areas, custom: learned, expected: expected, cache: cache,
+                        revision: token,
+                        knownHand: knownHand, previewOnly: previewOnly, profile: configuration)
+                }
+                return freshStream
+                    ? cache.readLive(frame, revision: token, expected: expected, hand: knownHand, scan: scan)
+                    : scan()
             }
             let found = BurstMove.find(
-                in: burst, before: baseline, current: scene, regions: areas, custom: learned)
+                in: burst, before: baseline, current: scene, regions: areas, custom: learned,
+                profile: configuration)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.processing = false

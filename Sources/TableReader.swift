@@ -211,7 +211,7 @@ enum TableReader {
         if buttons.settlement {
             // 对家出完时，胜利角标会贴在最后一手的右上角。先核对头像余量为零，
             // 再读同一张牌的点数，不能把仍留在另一侧的上一手归给赢家。
-            let counts = countPair(px, buttons: buttons)
+            let counts = countPair(px, buttons: buttons, regions: regions)
             for (seat, n) in counts { result.remaining[seat] = n }
             // 浅色背景会把牌纸和胜利角标连到一起。仅在对应座位余量归零时，
             // 用独立的点数带再核对一次，后续仍要与最后一次已知余量逐张匹配。
@@ -270,6 +270,11 @@ enum TableReader {
             return result
         }
         result.bottom = kitty(image, px, blobs: paper, region: regions["bottom"], custom: custom)
+        if buttons.layout == .compact, regions["bottom"] == nil,
+            let integrated = integratedKitty(image, px, blobs: paper, custom: custom)
+        {
+            result.bottom = integrated
+        }
         if result.bottom.isEmpty {
             // 底牌被打出时会单独变暗。只在顶部带状区域内查找同组的浅色和灰色小牌。
             let height = min(px.height / 3, Int(px.h * (px.header + 0.17)))
@@ -292,13 +297,85 @@ enum TableReader {
             if case .bid = $0 { return true }
             return false
         }
-        for (side, n) in countPair(px, buttons: buttons, played: result.played) {
+        for (side, n) in countPair(px, buttons: buttons, played: result.played, regions: regions) {
             // 初始 17 张的叫分画面中不存在“对手只剩 7 张”。细窄的 1 被压缩后经常
             // 消失，此时把该读数留空，不能用它阻塞已确认的起手叫分按钮。
             if !bidding || hand.count != 17 || n == 17 { result.remaining[side] = n }
         }
         result.landlord = identifyLandlord(result, words: buttons.words)
+        if buttons.layout == .compact, !hand.isEmpty {
+            // 斜角“地主”会随手牌减少而向中心移动，不能一直要求它在最右一列。
+            let owner = buttons.words.contains { w in
+                w.text == "地主" && w.score >= 0.3 && (0.58...0.79).contains(w.box.midY)
+                    && (0.46...1).contains(w.box.midX) && w.box.height > 0.045
+            }
+            if owner && result.remaining[.left] != 20 && result.remaining[.right] != 20 {
+                result.landlord = .me
+            }
+        }
         return result
+    }
+
+    // 一些牌桌把三张底牌嵌在记牌器右端，整条白底是同一个连通域。
+    // 只读末端三个独立牌格的上半部，不将记牌器的 Q、J、10 等列标题认成底牌。
+    private static func integratedKitty(
+        _ image: CGImage, _ px: TablePixels, blobs: [TablePixels.Blob], custom: [Glyph]
+    ) -> [RankHit]? {
+        for blob in blobs {
+            let r = blob.rect
+            let box = px.norm(r)
+            guard box.minY >= px.header - 0.006, box.maxY < px.header + 0.16,
+                (0.26...0.70).contains(box.width), (0.048...0.13).contains(box.height),
+                (6.8...9.5).contains(blob.ratio), blob.density > 0.62
+            else { continue }
+            var hits = [RankHit]()
+            for i in 0..<3 {
+                let unit = r.width / 21.4
+                let cx = r.maxX - (3.25 - CGFloat(i) * 1.06) * unit
+                let cell = CGRect(
+                    x: cx - unit * 0.483, y: r.minY + r.height * 0.108, width: unit * 0.966,
+                    height: r.height * 0.49
+                ).integral.intersection(px.bounds)
+                guard !cell.isEmpty else { break }
+                let row = RankReader.read(image, region: px.norm(cell), custom: custom)
+                if row.count == 1, let rank = row.first, rank.score >= 0.72,
+                    rank.box.height * px.h > 0.28 * r.height
+                {
+                    hits.append(rank)
+                    continue
+                }
+                // 已打出的底牌会被淡化为灰字。分隔线比灰字还深，必须先裁去边框，
+                // 再在原点数的位置检查完整字形，不能把整张白卡送去做相似度比较。
+                let core = CGRect(
+                    x: cx - unit * 0.36, y: r.minY + r.height * 0.18, width: unit * 0.72,
+                    height: r.height * 0.39
+                ).integral.intersection(px.bounds)
+                guard !core.isEmpty else { break }
+                var best: RankHit?
+                for threshold: UInt8 in [145, 175, 193, 210, 217, 221, 224, 228] {
+                    var rect = CGRect.null
+                    for y in Int(core.minY)..<Int(core.maxY) {
+                        for x in Int(core.minX)..<Int(core.maxX) where px.shade[y * px.width + x] < threshold {
+                            rect = rect.union(CGRect(x: x, y: y, width: 1, height: 1))
+                        }
+                    }
+                    guard !rect.isNull, (0.30...0.49).contains(rect.height / r.height),
+                        (0.38...1.18).contains(rect.width / rect.height), abs(rect.midX - cx) < unit * 0.21
+                    else { continue }
+                    let sample = Glyph(rect) { px.shade[$1 * px.width + $0] < threshold }
+                    let (name, score) = sample.match(learned: custom)
+                    let (printed, quality) = sample.match()
+                    let result = score > 0.93 ? (name, score) : (printed, quality)
+                    if result.1 > max(best?.score ?? 0, 0.75), Pack.ranks.contains(result.0) {
+                        best = RankHit(
+                            rank: result.0, box: px.norm(rect), red: false, sample: sample, score: result.1)
+                    }
+                }
+                if let best { hits.append(best) }
+            }
+            if hits.count == 3 && Pack.valid(hits.map(\.rank)) { return hits }
+        }
+        return nil
     }
 
     // 胜利角标从牌顶斜向右边缘。沿对角线的两端都必须有橙色，条带外应仍是牌纸。
@@ -906,8 +983,154 @@ enum TableReader {
         let score: Float
     }
 
-    private static func countPair(_ px: TablePixels, buttons: Buttons, played: [Seat: [RankHit]] = [:])
+    // 紧凑桌面的余量在头像内侧。按游戏内容区域换算高度，同时读取镜像的两格，
+    // 将装饰边框、头像下方的金币余额和顶部的记牌器排除在外。
+    private static func compactCounters(_ px: TablePixels, words: [Word]) -> [Seat: Int] {
+        let content = (1 - px.header) * px.h
+        let centerY = px.header * px.h + content * 0.445
+        let dy = Int(content * 0.022)
+        let dx = Int(px.w * 0.0122)
+        func number(_ center: CGFloat) -> Int? {
+            let x0 = Int((px.w * center).rounded())
+            let y0 = Int(centerY.rounded())
+            guard x0 > dx, y0 > dy, x0 + dx < px.width, y0 + dy < px.height else { return nil }
+            let ocr = words.compactMap { w -> Int? in
+                guard abs(w.box.midY * px.h - centerY) < content * 0.016,
+                    abs(w.box.midX - center) < 0.013, w.box.width < 0.044,
+                    let n = Int(w.text), (0...20).contains(n)
+                else { return nil }
+                return n
+            }
+            var scores = [Int: Float]()
+            for threshold: UInt8 in [165, 176, 185, 195, 205] {
+                var parts = [CGRect]()
+                var r = CGRect.null
+                for x in x0 - dx...x0 + dx {
+                    var col = CGRect.null
+                    for y in y0 - dy...y0 + dy where px.shade[y * px.width + x] >= threshold {
+                        col = col.union(CGRect(x: x, y: y, width: 1, height: 1))
+                    }
+                    if !col.isNull {
+                        r = r.union(col)
+                    } else if !r.isNull {
+                        parts.append(r)
+                        r = .null
+                    }
+                }
+                if !r.isNull { parts.append(r) }
+                parts.removeAll { $0.height < content * 0.011 }
+                guard (1...2).contains(parts.count),
+                    abs(parts.reduce(CGRect.null) { $0.union($1) }.midX - CGFloat(x0)) <= px.w * 0.0045,
+                    parts.allSatisfy({
+                        (0.019...0.036).contains($0.height / content)
+                            && (0.23...0.92).contains($0.width / $0.height)
+                            && abs($0.midY - centerY) < 0.0055 * content
+                    })
+                else { continue }
+                var value = 0
+                var confidence: Float = 1
+                for glyph in parts {
+                    let (mark, score) = Glyph(glyph) { px.shade[$1 * px.width + $0] >= threshold }.match(
+                        learned: Glyph.numerals)
+                    let digit = glyph.width < glyph.height * 0.45 ? 1 : (Int(mark) ?? 99)
+                    value = value * 10 + digit
+                    confidence = min(confidence, score)
+                }
+                if (1...20).contains(value), confidence > 0.685, String(value).count == parts.count {
+                    scores[value, default: 0] += confidence
+                }
+            }
+            if let n = ocr.first, ocr.count == 1 { scores[n, default: 0] += 1.65 }
+            let order = scores.sorted { ($0.value, -$0.key) > ($1.value, -$1.key) }
+            guard let first = order.first, first.value >= 1.31,
+                order.count == 1 || first.value - order[1].value > 0.20
+            else { return nil }
+            return first.key
+        }
+        var seats = [Seat: Int]()
+        if let left = number(0.1176), left > 0 { seats[.left] = left }
+        if let right = number(0.8837), right > 0 { seats[.right] = right }
+        return seats
+    }
+
+    private static func countPair(
+        _ px: TablePixels, buttons: Buttons, played: [Seat: [RankHit]] = [:],
+        regions: [String: CGRect] = [:]
+    )
         -> [Seat: Int]
+    {
+        let compact = buttons.layout == .compact ? compactCounters(px, words: buttons.words) : [:]
+        var result = compact.count == 2 ? compact : mirroredCounts(px, buttons: buttons, played: played)
+        for side in [Seat.left, .right] {
+            guard let roi = regions[side == .left ? "leftCount" : "rightCount"] else { continue }
+            // 用户往往会把整块头像徽标一起框入。只要实际数字还在框内，优先沿用
+            // 已剔除边框、经过多阈值投票的本帧结果，不让装饰线盖掉清晰的“17”。
+            let center = CGPoint(x: side == .left ? 0.1176 : 0.8837, y: px.header + (1 - px.header) * 0.445)
+            if let n = compact[side], roi.contains(center) {
+                result[side] = n
+                continue
+            }
+            // 框选区作为数字搜索范围，禁止把框中心当成点击点，或用之前的数值代填。
+            let words = buttons.words.compactMap { w -> Int? in
+                let t = TableProfile.compact(w.text).replacingOccurrences(of: "剩", with: "")
+                    .replacingOccurrences(of: "张", with: "")
+                guard roi.contains(CGPoint(x: w.box.midX, y: w.box.midY)), w.score >= 0.45,
+                    let n = Int(t), (0...20).contains(n)
+                else { return nil }
+                return n
+            }
+            let value = words.count == 1 ? words[0] : counterInBox(px, box: roi)
+            result[side] = value == 0 && !buttons.settlement && played[side] == nil ? nil : value
+        }
+        return result
+    }
+
+    private static func counterInBox(_ px: TablePixels, box: CGRect) -> Int? {
+        let crop = box.applying(CGAffineTransform(scaleX: px.w, y: px.h)).integral.intersection(px.bounds)
+        guard !crop.isEmpty, crop.width < px.w * 0.22, crop.height < px.h * 0.18 else { return nil }
+        var candidates = [Int: Int]()
+        for white in [true, false] {
+            for limit in [UInt8(165), 190, 212] {
+                func active(_ x: Int, _ y: Int) -> Bool {
+                    let shade = px.shade[y * px.width + x]
+                    return white ? shade >= limit : shade < 255 - limit
+                }
+                var parts = [CGRect]()
+                var r = CGRect.null
+                for x in Int(crop.minX)..<Int(crop.maxX) {
+                    var col = CGRect.null
+                    for y in Int(crop.minY)..<Int(crop.maxY) where active(x, y) {
+                        col = col.union(CGRect(x: x, y: y, width: 1, height: 1))
+                    }
+                    if !col.isNull {
+                        r = r.union(col)
+                    } else if !r.isNull {
+                        parts.append(r)
+                        r = .null
+                    }
+                }
+                if !r.isNull { parts.append(r) }
+                parts.removeAll { $0.height < crop.height * 0.26 }
+                guard (1...2).contains(parts.count),
+                    parts.allSatisfy({
+                        $0.height > 5 && $0.height > crop.height * 0.39
+                            && (0.19...0.97).contains($0.width / $0.height)
+                    })
+                else { continue }
+                let ranks = parts.map { Glyph($0, pixel: active).match(learned: Glyph.numerals) }
+                guard ranks.allSatisfy({ $0.1 >= 0.71 }), let value = Int(ranks.map { $0.0 }.joined()),
+                    (0...20).contains(value),
+                    String(value).count == ranks.count
+                else { continue }
+                candidates[value, default: 0] += 1
+            }
+        }
+        let certain = candidates.filter { $0.value >= 2 }
+        return certain.count == 1 ? certain.first?.key : nil
+    }
+
+    private static func mirroredCounts(_ px: TablePixels, buttons: Buttons, played: [Seat: [RankHit]]) -> [Seat:
+        Int]
     {
         var readings = [CounterHit]()
         for word in buttons.words where word.score >= 0.55 {

@@ -87,8 +87,11 @@ if CommandLine.arguments.count == 2 && CommandLine.arguments.last == "--check-co
 
 if CommandLine.arguments.dropFirst().first == "--replay" {
     do {
-        guard CommandLine.arguments.count == 3 else { throw RoundError("用法：DouKing --replay <局目录或帧目录>") }
-        try Replay.run(URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true))
+        let saved = CommandLine.arguments.count == 4 && CommandLine.arguments.last == "--saved-layout"
+        guard CommandLine.arguments.count == 3 || saved else {
+            throw RoundError("用法：DouKing --replay <局目录或帧目录> [--saved-layout]")
+        }
+        try Replay.run(URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true), savedLayout: saved)
         exit(0)
     } catch {
         FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
@@ -123,7 +126,8 @@ if CommandLine.arguments.dropFirst().first == "--read" {
                 failed = true
                 return
             }
-            let hits = RankReader.read(img, region: nil)
+            let board = TableSpace.find(img, manual: nil).image(img) ?? img
+            let hits = RankReader.read(board, region: nil)
             print(url.lastPathComponent, hits.count, hits.map(\.rank).joined(separator: " "))
         }
     }

@@ -1,8 +1,7 @@
 import CoreGraphics
 import Foundation
 
-// 一条连线的识别队列独占一份缓存。只比较下半屏像素，不因倒计时跳字而重算手牌。
-// 牌局状态、按钮、余量和窗口输入权限始终从新帧获取，不能复用点击授权。
+// 一条连线的识别队列独占一份缓存。局部缓存只比较下半屏像素，窗口输入许可始终重新核对。
 final class HandCache {
     private var previous: Data?
     private var lastSize = CGSize.zero
@@ -10,6 +9,68 @@ final class HandCache {
     private var count: Int?
     private var dimmed = false
     private var cards = [RankHit]()
+
+    private struct StaticTable {
+        let pixels: Data
+        let stride: Int
+        let format: CGBitmapInfo
+        let colorSpace: CGColorSpace?
+        let revision: Int
+        let expected: Int?
+        let hand: [String]
+        let scene: Scene
+        let expires: TimeInterval
+    }
+    private var stationary: StaticTable?
+
+    // 模拟器静止时共享流仍在送新帧。连续两次完整识别一致后，短时间内只有整窗
+    // 每个像素、配置代次、手牌先验都相同时才复用识别。原图、时间与投递权限从不缓存。
+    func readLive(_ frame: CGImage, revision: Int, expected: Int?, hand: [String], scan: () -> Scene) -> Scene {
+        guard frame.bitsPerPixel == 32, frame.bitsPerComponent == 8, (1...2400).contains(frame.width),
+            (1...2400).contains(frame.height), frame.bytesPerRow >= frame.width * 4,
+            let raw = frame.dataProvider?.data, let src = CFDataGetBytePtr(raw),
+            CFDataGetLength(raw) >= frame.bytesPerRow * frame.height
+        else {
+            stationary = nil
+            return scan()
+        }
+        // ScreenCaptureKit 交付的缓冲区可能有行尾对齐和额外整页。复制每行所有可见像素，
+        // 不比较未定义的填充字节，也不能持有即将被下一帧覆盖的采集缓冲区。
+        let width = frame.width * 4
+        var bytes = Data(count: width * frame.height)
+        defer { withExtendedLifetime(raw) {} }
+        bytes.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            for y in 0..<frame.height {
+                base.advanced(by: y * width).copyMemory(
+                    from: src.advanced(by: y * frame.bytesPerRow), byteCount: width)
+            }
+        }
+        let prior = stationary
+        let identical =
+            prior.map {
+                $0.revision == revision && $0.expected == expected && $0.hand == hand
+                    && $0.stride == frame.bytesPerRow && $0.format == frame.bitmapInfo
+                    && $0.colorSpace == frame.colorSpace
+                    && $0.scene.dimensions == CGSize(width: frame.width, height: frame.height)
+                    && $0.pixels == bytes
+            } ?? false
+        if identical, let prior, ProcessInfo.processInfo.systemUptime < prior.expires { return prior.scene }
+        let scene = scan()
+        let e = scene.facts
+        guard !scene.previewOnly, e.turn == .me, e.rowEnabled, e.myControls, e.issue.isEmpty,
+            !e.settlement, !e.managed, !e.dragging, !e.hand.isEmpty
+        else {
+            stationary = nil
+            return scene
+        }
+        let stable = identical && prior?.scene.matches(scene) == true
+        stationary = StaticTable(
+            pixels: bytes, stride: frame.bytesPerRow, format: frame.bitmapInfo, colorSpace: frame.colorSpace,
+            revision: revision, expected: expected,
+            hand: hand, scene: scene, expires: stable ? ProcessInfo.processInfo.systemUptime + 0.9 : 0)
+        return scene
+    }
 
     func read(_ frame: CGImage, region: CGRect?, custom: [Glyph], expected: Int?, managed: Bool, revision: Int)
         -> [RankHit]
@@ -54,14 +115,59 @@ struct Scene {
     let facts: Evidence
     let dimensions: CGSize
     let previewOnly: Bool
+    var space = TableSpace()
+    var layoutPreference = TableLayout.auto
+    var localHand: [RankHit] {
+        space.frame == TableSpace.unit ? hand : hand.map { $0.positioned(space.inside($0.box)) }
+    }
 
     static func read(
         _ frame: CGImage, regions: [String: CGRect] = [:], custom: [Glyph] = [], expected: Int? = nil,
-        cache: HandCache? = nil, revision: Int = 0, knownHand: [String] = [], previewOnly: Bool = false
+        cache: HandCache? = nil, revision: Int = 0, knownHand: [String] = [], previewOnly: Bool = false,
+        profile: TableProfile = TableProfile()
+    ) -> Scene {
+        let space = TableSpace.find(frame, manual: regions["board"])
+        let size = CGSize(width: frame.width, height: frame.height)
+        let areas = regions.filter { $0.key != "board" }.mapValues {
+            space.inside($0).intersection(TableSpace.unit)
+        }
+        guard let board = space.image(frame), areas.values.allSatisfy({ !$0.isEmpty }),
+            regions["board"] == nil || space.frame != TableSpace.unit || regions["board"] == TableSpace.unit
+        else {
+            var evidence = Evidence()
+            evidence.issue = "框选区域不完整，请复位或框住整张牌桌"
+            evidence.rules = profile.rules
+            return Scene(
+                hand: [], table: TableRead(), buttons: Buttons(), facts: evidence, dimensions: size,
+                previewOnly: previewOnly, layoutPreference: profile.layout)
+        }
+        let local = recognize(
+            board, regions: areas, custom: custom, expected: expected, cache: cache, revision: revision,
+            knownHand: knownHand, previewOnly: previewOnly, profile: profile)
+        if space.frame == TableSpace.unit { return local }
+        func translate(_ hits: [RankHit]) -> [RankHit] { hits.map { $0.positioned(space.outside($0.box)) } }
+        var table = local.table
+        table.bottom = translate(table.bottom)
+        table.played = table.played.mapValues(translate)
+        var buttons = local.buttons
+        buttons.targets = buttons.targets.mapValues { space.outside($0) }
+        buttons.cancelManaged = buttons.cancelManaged.map { space.outside($0) }
+        buttons.words = buttons.words.map { Word(text: $0.text, box: space.outside($0.box), score: $0.score) }
+        return Scene(
+            hand: translate(local.hand), table: table, buttons: buttons, facts: local.facts, dimensions: size,
+            previewOnly: previewOnly, space: space, layoutPreference: profile.layout)
+    }
+
+    private static func recognize(
+        _ frame: CGImage, regions: [String: CGRect], custom: [Glyph], expected: Int?,
+        cache: HandCache?, revision: Int, knownHand: [String], previewOnly: Bool, profile: TableProfile
     ) -> Scene {
         // Vision 首次准备中文模型时，先用独立的像素和字形通路显示牌面。
         // 此时尚未检查操作按钮和遮挡，预览帧不能确认轮次或参与点击。
-        let buttons = previewOnly ? Buttons() : ButtonReader.read(frame)
+        var buttons =
+            previewOnly
+            ? Buttons(rules: profile.rules)
+            : ButtonReader.read(frame, profile: profile, band: regions["controls"])
         var hand =
             cache?.read(
                 frame, region: regions["hand"], custom: custom, expected: expected, managed: buttons.managed,
@@ -69,6 +175,20 @@ struct Scene {
             ?? RankReader.read(
                 frame, region: regions["hand"], custom: custom, expectedCount: expected, dimmed: buttons.managed
             )
+        // 无标题投屏也能按牌角基线辅助选择布局。只有手牌较完整、同排位置可靠时才使用。
+        if profile.layout == .auto, buttons.layout != .compact, hand.count >= 4,
+            hand.allSatisfy({ (0.586...0.709).contains($0.box.minY) }),
+            !buttons.words.contains(where: { $0.text.uppercased().contains("JJ斗地主") })
+        {
+            // 无标题小窗第一次只能看见手牌。沿用全图 OCR 结果，按同一套布局重算按钮和气泡。
+            if previewOnly {
+                buttons.layout = .compact
+            } else {
+                buttons = ButtonReader.read(
+                    frame, profile: TableProfile(layout: .compact, rules: profile.rules),
+                    originalWords: buttons.words, band: regions["controls"])
+            }
+        }
         var dragging = false
         // 玩家手动拖选时，抬起的牌会单独变暗。只能用从当前帧读出的、能覆盖原牌角的完整行。
         if !buttons.managed, buttons.offered.contains(.play), let count = expected, count > hand.count,
@@ -102,12 +222,14 @@ struct Scene {
         facts.dragging = dragging
         return Scene(
             hand: hand, table: table, buttons: buttons, facts: facts,
-            dimensions: CGSize(width: frame.width, height: frame.height), previewOnly: previewOnly)
+            dimensions: CGSize(width: frame.width, height: frame.height), previewOnly: previewOnly,
+            layoutPreference: profile.layout)
     }
 
     // 出牌按钮、每张牌的位置都需稳定。动画中即便点数没变，也不使用旧坐标点击。
     func matches(_ other: Scene) -> Bool {
-        guard previewOnly == other.previewOnly, dimensions == other.dimensions, facts == other.facts,
+        guard previewOnly == other.previewOnly, dimensions == other.dimensions, space == other.space,
+            facts == other.facts,
             hand.count == other.hand.count
         else {
             return false
@@ -127,6 +249,7 @@ struct Scene {
     // 对手气泡消失或卡通头像切换不应使同一手牌反复从头计算。
     func permits(_ command: Command, after prior: Scene?) -> Bool {
         guard let prior, !previewOnly, !prior.previewOnly, dimensions == prior.dimensions,
+            space == prior.space, facts.layout == prior.facts.layout, facts.rules == prior.facts.rules,
             !facts.managed, !prior.facts.managed, !facts.dragging,
             !prior.facts.dragging,
             facts.issue.isEmpty, prior.facts.issue.isEmpty, !facts.settlement, !prior.facts.settlement,
@@ -155,7 +278,7 @@ struct Scene {
 extension BurstMove {
     static func find(
         in images: [CGImage], before: RoundState, current: Scene,
-        regions: [String: CGRect], custom: [Glyph]
+        regions: [String: CGRect], custom: [Glyph], profile: TableProfile = TableProfile()
     ) -> BurstMove? {
         let now = current.facts
         guard !images.isEmpty, before.phase == .play, !current.previewOnly, !now.settlement,
@@ -175,10 +298,11 @@ extension BurstMove {
             let report = autoreleasepool {
                 Scene.read(
                     image, regions: regions, custom: custom, expected: before.hand.count,
-                    knownHand: before.hand, previewOnly: true)
+                    knownHand: before.hand, previewOnly: true, profile: profile)
             }
             let f = report.facts
-            guard f.issue.isEmpty, f.hand == before.hand, f.bottom.isEmpty || f.bottom == before.bottom,
+            guard report.space == current.space, f.issue.isEmpty, f.hand == before.hand,
+                f.bottom.isEmpty || f.bottom == before.bottom,
                 f.remaining[seat] == prior - count, f.remaining[other] == before.remaining[other],
                 let cards = f.played[seat], cards.count == count,
                 report.table.played[seat]?.allSatisfy({ $0.score >= 0.72 }) == true,
@@ -204,10 +328,17 @@ struct TurnClock {
     private var passed: Key?
     private var started: TimeInterval = 0
     private var last: TimeInterval = 0
+    private var deadline: TimeInterval?
     private var redFrames = 0
     private(set) var elapsed: TimeInterval = 0
     var alreadyPassed: Bool { key != nil && key == passed }
-    var urgent: Bool { key != nil && (redFrames >= 2 || elapsed >= 7) }
+    var urgent: Bool {
+        guard key != nil else { return false }
+        if redFrames >= 2 { return true }
+        // 给选牌和提交留出七秒。长倒计时不应刚等七秒就放弃 Max 的搜索；
+        // 计时数字完全未读到时仍允许按本地经过时间保护出牌。
+        return elapsed >= 7 && (deadline.map { $0 - last <= 7 } ?? true)
+    }
 
     mutating func read(_ scene: Scene, captured: TimeInterval) {
         let e = scene.facts
@@ -230,8 +361,13 @@ struct TurnClock {
             started = captured
             key = current
             redFrames = 0
+            deadline = nil
         }
         elapsed = max(0, captured - started)
+        if scene.buttons.clockVisible, let seconds = scene.buttons.secondsLeft, seconds > 5 {
+            // 同手倒计时只能缩短。静止投屏反复送出“25”不能让保护时限一直向后推。
+            deadline = min(deadline ?? .infinity, captured + TimeInterval(seconds))
+        }
         if captured > last {
             // 截屏压缩会使红色渐变偏橙。数字仍能读清时，剩余五秒也视作预警。
             // 同一张截图重复处理不累计帧数。
@@ -294,10 +430,11 @@ struct TurnClock {
         guard urgent, !alreadyPassed, let prior, state.phase == .play, state.next == .me,
             scene.buttons.clockVisible, prior.buttons.clockVisible, e.hand == state.hand,
             e.remaining == state.remaining, e.remaining == prior.facts.remaining,
-            !state.missingBottom, e.turn == .me, prior.facts.turn == .me
+            e.turn == .me, prior.facts.turn == .me
         else { return nil }
         let move: [String]
-        let selected = e.enabled.contains(.play) ? HandSelection.preselected(frame, hand: scene.hand) : []
+        guard let board = scene.space.image(frame) else { return nil }
+        let selected = e.enabled.contains(.play) ? HandSelection.preselected(board, hand: scene.localHand) : []
         if !e.forcedPass && state.safePlay(state.hand) {
             move = state.hand
         } else if !selected.isEmpty && state.safePlay(selected) {
@@ -342,10 +479,11 @@ struct ConfirmedAction {
             reply.ok, let cmd = reply.command
         else { return .stop("局面已变化，未提交旧建议") }
         let cards = Pack.ordered(reply.cards ?? [])
-        if state.missingBottom && reply.consensus != true {
-            return .wait("底牌候选有分歧，仅显示建议；请框选三张底牌")
-        }
         switch cmd {
+        case .choice(let kind, let value):
+            guard (0...1).contains(value), state.offer == kind, e.offer == kind, e.rules != .play,
+                e.enabled.contains(cmd), e.offered.contains(.choice(kind, 1 - value))
+            else { return .stop("叫抢或加倍按钮与当前阶段不符") }
         case .bid(let b):
             guard state.phase == .bid && (b == 0 || b > (state.bids.max() ?? 0))
             else { return .stop("叫分与轮次不匹配") }
@@ -364,10 +502,11 @@ struct ConfirmedAction {
             else { return .stop("出牌动作未通过规则校验") }
             if cmd == .play {
                 guard e.offered.contains(.play) else { return .wait("等待出牌按钮") }
+                guard let board = scene.space.image(frame) else { return .wait("等待确认牌桌范围") }
                 switch selection.step(
-                    image: frame, hand: scene.hand, wanted: cards, playEnabled: e.enabled.contains(.play))
+                    image: board, hand: scene.localHand, wanted: cards, playEnabled: e.enabled.contains(.play))
                 {
-                case .click(let p): return .select(p)
+                case .click(let p): return .select(scene.space.outside(p))
                 case .stop(let reason): return .stop(reason)
                 case .wait(let reason): return .wait(reason)
                 case .ready: break
@@ -376,7 +515,8 @@ struct ConfirmedAction {
         }
         guard let box = scene.buttons.targets[cmd] else { return .wait("等待对应按钮可用") }
         let p = CGPoint(x: box.midX, y: box.midY)
-        guard p.x > 0.06, p.x < 0.94, p.y > 0.34, p.y < 0.78,
+        let local = scene.space.inside(box)
+        guard local.midX > 0.06, local.midX < 0.94, local.midY > 0.34, local.midY < 0.78,
             p.y < (scene.hand.map(\.box.minY).min() ?? 0)
         else { return .stop("操作按钮位置异常") }
         return .commit(p, SentMove(command: cmd, cards: cards, before: state))

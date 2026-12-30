@@ -48,6 +48,7 @@ struct MoveRequest: Codable, Equatable {
     var alternatives: [[[String]]]?
     var targets: [[String]]?
     var snapshot: ResumeSnapshot?
+    var declarations: [Declaration]?
 }
 
 struct MoveReply: Codable {
@@ -63,6 +64,10 @@ struct MoveReply: Codable {
     var command: Command? {
         guard ok else { return nil }
         switch kind {
+        case "call", "rob", "stake":
+            if let k = kind, let c = TableChoice(rawValue: k), let v = value, (0...1).contains(v) {
+                return .choice(c, v)
+            }
         case "bid": if let v = value, (0...3).contains(v) { return .bid(v) }
         case "double": if let v = value, (0...1).contains(v) { return .double(v) }
         case "play": if let cards { return cards.isEmpty ? .pass : .play }
@@ -85,6 +90,20 @@ struct RoundState: Equatable {
     var first: Seat?
     var initial = [String]()  // 通常是取底前的 17 张；本家从已拿底的开局接入时可暂存 20 张。
     var mode = "bid123"
+    // 叫抢与同期加倍按公开宣告记账。只有在取底或公开牌量确认地主后才进入纯出牌模式。
+    var offer: TableChoice?
+    var declarations = [Declaration]()
+    var isContest: Bool { mode == "auction" || declarations.contains { $0.choice != .stake } }
+    mutating func record(_ event: Declaration) {
+        guard !declarations.contains(event), declarations.count < 12 else { return }
+        if event.choice == .stake {
+            if let old = declarations.firstIndex(where: { $0.seat == event.seat && $0.choice == .stake }) {
+                if event.value == 2 { declarations[old] = event }
+                return
+            }
+        }
+        declarations.append(event)
+    }
     var bids = [Int]()
     var bottom = [String]()
     var doubles = [Int]()
@@ -124,6 +143,8 @@ struct RoundState: Equatable {
     }
     var phase: DealStage {
         if ended || bids == [0, 0, 0] { return .end }
+        if let offer { return offer == .stake ? .double : .bid }
+        if mode == "auction" { return .reveal }
         if segmentCounts != nil { return remaining.values.contains(0) ? .end : .play }
         guard first != nil else { return .waiting }
         guard landlord != nil else { return .bid }
@@ -133,6 +154,8 @@ struct RoundState: Equatable {
         return .play
     }
     var stage: String {
+        if !ended, let offer { return offer.title }
+        if !ended, mode == "auction" { return "等待定地主" }
         switch phase {
         case .waiting: return "等待开局"
         case .bid: return "叫分"
@@ -144,6 +167,7 @@ struct RoundState: Equatable {
         }
     }
     var next: Seat? {
+        if !ended, offer != nil { return .me }
         switch phase {
         case .bid: return first?.next(bids.count)
         case .reveal: return blindOffer ? .me : nil
@@ -206,12 +230,14 @@ struct RoundState: Equatable {
         guard let first = first ?? leadSeat else { return [] }
         var rows = [(Seat, String)]()
         for (i, b) in bids.enumerated() { rows.append((first.next(i), b == 0 ? "不叫" : "叫 \(b) 分")) }
+        for d in declarations where d.choice != .stake { rows.append((d.seat, d.text)) }
         guard let lord = leadSeat else { return rows }
         if segmentCounts != nil {
             rows.append((.me, "局面续接 · 剩 \(initial.count) 张"))
         } else {
             rows.append((lord, "地主 · 底牌 " + (bottom.isEmpty ? "待识别" : Pack.display(bottom))))
         }
+        for event in declarations where event.choice == .stake { rows.append((event.seat, event.text)) }
         for (i, d) in doubles.enumerated() { rows.append((lord.next(i + 1), d == 1 ? "加倍" : "不加倍")) }
         for (i, p) in plays.enumerated() {
             let label = p.contains("?") ? "点数未知 · \(p.count) 张" : (p.isEmpty ? "不出" : Pack.display(p))
@@ -227,6 +253,20 @@ struct RoundState: Equatable {
         return result
     }
     var request: MoveRequest? {
+        if let offer, !ended, plays.isEmpty {
+            if offer == .stake {
+                guard let lord = landlord, bottom.count == 3, hand.count == (lord == .me ? 20 : 17) else {
+                    return nil
+                }
+                return MoveRequest(
+                    mode: offer.rawValue, seat: (3 - lord.rawValue) % 3, hand: hand, bottom: bottom,
+                    bids: [], doubles: [], plays: [], declarations: declarations)
+            }
+            guard hand.count == 17, landlord == nil else { return nil }
+            return MoveRequest(
+                mode: offer.rawValue, seat: 0, hand: hand, bottom: [], bids: [], doubles: [],
+                plays: [], declarations: declarations)
+        }
         if let snapshot {
             guard next == .me, phase == .play, hand.count == remaining[.me],
                 !plays.contains(where: { $0.contains("?") })
@@ -400,6 +440,9 @@ struct RoundState: Equatable {
             replayedPlays.remove(plays.count)
         } else if segmentCounts != nil {
             self = RoundState()
+        } else if !declarations.isEmpty && (declarations.last?.choice == .stake || bottom.isEmpty) {
+            let item = declarations.removeLast()
+            if item.seat == .me { offer = item.choice }
         } else if !doubles.isEmpty {
             doubles.removeLast()
         } else if !bottom.isEmpty {

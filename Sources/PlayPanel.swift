@@ -66,7 +66,7 @@ struct PlayPanel: View {
             HStack(spacing: 8) {
                 Toggle("自动操作", isOn: Binding(get: { desk.automatic }, set: { desk.setAutomatic($0) }))
                     .toggleStyle(.switch).controlSize(.small).tint(.mint)
-                    .disabled(!desk.automatic && (!desk.live || desk.paused))
+                    .disabled(!desk.automatic && (!desk.live || desk.paused || desk.unsupportedMode != nil))
                     .help(desk.live ? desk.route.explanation : "连接实时窗口后可开启")
                 Spacer()
                 Button {
@@ -126,7 +126,7 @@ struct PlayPanel: View {
                 }.buttonStyle(.plain)
             }
             if desk.automatic { Text("切换方式会先停止当前自动操作。").font(.caption).foregroundStyle(Felt.vermilion) }
-        }.frame(width: 292).padding(15).foregroundStyle(Felt.ink)
+        }.frame(width: 292).padding(15).foregroundStyle(Felt.ink).background(Felt.paper)
     }
 
     private func players(_ compact: Bool) -> some View {

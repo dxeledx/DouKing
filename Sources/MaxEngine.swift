@@ -71,8 +71,10 @@ final class MaxEngine {
         worker = process
     }
 
-    func run(_ request: MoveRequest, root: URL = Bundle.main.bundleURL.deletingLastPathComponent()) -> MoveReply
-    {
+    func run(
+        _ request: MoveRequest, root: URL = Bundle.main.bundleURL.deletingLastPathComponent(),
+        secondsLeft: Int? = nil
+    ) -> MoveReply {
         queue.sync {
             do {
                 let prepared = self.worker?.isRunning == true && self.root == root
@@ -85,7 +87,10 @@ final class MaxEngine {
                 let timeout = DispatchSource.makeTimerSource(queue: .global())
                 // 首次加载模型需要更长时间。已预热的单手若迟迟不返回，应让后续轮次
                 // 有机会重启进程并计算，避免过期搜索占住整条决策队列。
-                timeout.schedule(deadline: .now() + (prepared && request.mode != "warmup" ? 9 : 35))
+                // 长时限的首出搜索可能超过九秒。只把多出的时间给搜索，仍给选牌和回读留足余量。
+                let searchLimit = min(16, max(9, (secondsLeft ?? 0) - 7))
+                timeout.schedule(
+                    deadline: .now() + .seconds(prepared && request.mode != "warmup" ? searchLimit : 35))
                 timeout.setEventHandler { if worker.isRunning { worker.terminate() } }
                 timeout.resume()
                 defer { timeout.cancel() }

@@ -125,12 +125,14 @@ final class GameSampler {
         // 第一帧可能还处于结算动画，等到新一局的首帧稳定后才切换目录。
         let newDeal =
             (before.phase == .end && after.phase != .end)
+            // 重玩同一副牌时，叫牌阶段重新出现也应单独保存，即使起手 17 张完全相同。
+            || (before.phase == .play && after.phase == .bid && e.bidding && e.rowEnabled)
             || ((before.first != nil || before.segmentCounts != nil) && before.initial != after.initial
                 && after.first != nil
                 && !before.missingBottom && !after.missingBottom)
         // 记牌器已经按手牌、牌型与余量核对过换局，不再等待两幅整桌像素一致。
         if newDeal { finish("new_deal") }
-        let visible = looksLikeTable(e, scene.hand)
+        let visible = looksLikeTable(e, scene.localHand)
         let changed = before != after
         if !active && visible && !(before.phase == .end && !newDeal) {
             start(newDeal ? RoundState() : before)
@@ -157,6 +159,7 @@ final class GameSampler {
             let prev = old.facts
             if e.played != prev.played || e.offered != prev.offered || e.managed != prev.managed
                 || e.turn != prev.turn || e.bids != prev.bids || e.bottom != prev.bottom
+                || e.declarations != prev.declarations || e.layout != prev.layout || scene.space != old.space
             {
                 reasons.append("signal")
             }

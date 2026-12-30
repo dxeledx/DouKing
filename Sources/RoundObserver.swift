@@ -2,6 +2,14 @@ import Foundation
 
 // 排除动画坐标、计时器数值等与动作无关的像素，使同一手牌可跨帧核对。
 struct Evidence: Equatable {
+    var layout = TableLayout.classic
+    var rules = RuleChoice.auto
+    var unsupportedMode: String?
+    var declarations = [Declaration]()
+    var offer: TableChoice? {
+        for item in offered { if case .choice(let k, _) = item { return k } }
+        return nil
+    }
     var hand = [String]()
     var bottom = [String]()
     var landlord: Seat?
@@ -14,20 +22,24 @@ struct Evidence: Equatable {
     var enabled = Set<Command>()
     var rowEnabled = false
     var forcedPass = false
+    var soloLead = false
     var managed = false
     var dragging = false
     var coveredDouble = false
     var settlement = false
+    var personalWin = false
     var finisher: Seat?
     var issue = ""
     var bidding: Bool {
-        offered.contains {
+        if let offer { return offer != .stake }
+        return offered.contains {
             if case .bid = $0 { return true }
             return false
         }
     }
     var doubling: Bool {
-        offered.contains {
+        if let offer { return offer == .stake }
+        return offered.contains {
             if case .double = $0 { return true }
             return false
         }
@@ -37,6 +49,9 @@ struct Evidence: Equatable {
 
     init() {}
     init(hand hits: [RankHit], table: TableRead, buttons: Buttons) {
+        layout = buttons.layout
+        rules = buttons.rules
+        declarations = buttons.declarations
         hand = Pack.ordered(hits.map(\.rank))
         bottom = Pack.ordered(table.bottom.map(\.rank))
         landlord = table.landlord
@@ -47,12 +62,19 @@ struct Evidence: Equatable {
         enabled = Set(buttons.targets.keys)
         rowEnabled = buttons.rowEnabled || !enabled.isEmpty
         forcedPass = buttons.forcedPass
+        soloLead = buttons.offered == [.play] && buttons.rowEnabled && buttons.clockVisible
         managed = buttons.managed
         coveredDouble = buttons.coveredDouble
         offered = buttons.offered.union(enabled)
         settlement = buttons.settlement
+        personalWin =
+            settlement && layout == .compact && hand.isEmpty
+            && buttons.words.contains {
+                $0.text == "胜利" && (0.30...0.70).contains($0.box.midX) && $0.box.midY < 0.45
+            }
+            && buttons.words.contains { ["继续游戏", "再来一局", "本局结算"].contains($0.text) }
         // 末手的旋转动画有时遮住牌角。只有角标确实落在对应出牌区，
-        // 且该席余量归零或本家手牌消失时，才独立记录谁出完，不能据此补牌。
+        // 且该席余量归零或本家手牌消失时才记录谁出完。能否还原末手另按轮次和整手牌型判断。
         if settlement {
             var sides = Set<Seat>()
             for word in buttons.words where word.text == "胜利" && word.score >= 0.70 {
@@ -78,17 +100,36 @@ struct Evidence: Equatable {
         for s in buttons.passes.union(table.passes) {
             if played[s] != nil { issue = s.label + "的牌面与不出同时出现" } else { played[s] = [] }
         }
-        let words = buttons.words.map { $0.text.replacingOccurrences(of: " ", with: "") }
-        if words.contains(where: { text in
-            ["超级加倍", "明牌加倍", "癞子", "二人斗地主", "四人斗地主", "残局", "冠军杯", "再看一次"].contains(
-                where: text.contains)
-                || (text.hasPrefix("第") && text.hasSuffix("关"))
-        }) {
-            issue = "检测到特殊玩法或其他弹窗"
+        unsupportedMode = TableProfile.unsupported(buttons.words) ?? (rules == .singleWild ? "单癞子" : nil)
+        if let name = unsupportedMode {
+            issue = "识别到" + name + "，当前按专用规则隔离，暂停普通局操作"
+        } else if buttons.blocked
+            && buttons.words.contains(where: {
+                $0.text == "超级加倍" && $0.box.width > 0.25 && abs($0.box.midX - 0.5) < 0.09
+            })
+        {
+            issue = "等待加倍动画结束"
+        } else if buttons.blocked || buttons.words.contains(where: { $0.text.contains("再看一次") }) {
+            issue = "牌桌有遮挡，等待操作行恢复"
+        }
+        if rules == .score && (offer == .call || offer == .rob) {
+            issue = "牌桌使用叫抢，请选择自动识别或三人叫抢"
+        } else if rules == .contest && bidding && offer == nil {
+            issue = "牌桌使用叫分，请选择自动识别或三人叫分"
         }
         if [bidding, doubling, playing].filter({ $0 }).count > 1 { issue = "操作阶段不明确" }
-        if hits.contains(where: { !$0.usable }) || !Pack.valid(hand) {
-            issue = "手牌点数未确认，请核对"
+        if issue.isEmpty && (hits.contains(where: { !$0.usable }) || !Pack.valid(hand)) {
+            if offer == .stake && ![17, 20].contains(hand.count) {
+                issue = "正在取底，等待手牌落位"
+            } else if !myControls,
+                buttons.words.contains(where: {
+                    $0.text.uppercased().contains("JOKER") && (0.41...0.65).contains($0.box.midY)
+                })
+            {
+                issue = "正在核对王的出牌动画"
+            } else {
+                issue = "手牌点数未确认，正在重读"
+            }
         }
         if !bottom.isEmpty
             && (bottom.count != 3 || !Pack.valid(bottom) || table.bottom.contains(where: { $0.score < 0.65 }))
@@ -110,8 +151,12 @@ struct SentMove {
     var cards: [String]
     var before: RoundState
     func confirmed(by after: RoundState) -> Bool {
-        guard before.initial == after.initial else { return false }
+        // 跨整轮续接的快照只证明局面已推进，不能把新快照的首张牌当作之前点击的回执。
+        guard before.initial == after.initial, before.snapshot == after.snapshot else { return false }
         switch command {
+        case .choice(let k, let n):
+            let item = Declaration(seat: .me, choice: k, value: n)
+            return !before.declarations.contains(item) && after.declarations.contains(item)
         case .bid(let n): return after.bids.dropFirst(before.bids.count).first == n
         case .double(let n): return after.doubles.dropFirst(before.doubles.count).first == n
         case .play, .pass: return after.plays.dropFirst(before.plays.count).first == cards
@@ -122,6 +167,7 @@ struct SentMove {
 struct RoundObserver {
     var round = RoundState()
     private var consumed = [Seat: [String]]()
+    private var pendingStakes = [Declaration]()
 
     mutating func replace(_ state: RoundState, visible: Evidence? = nil) {
         self = RoundObserver()
@@ -206,6 +252,7 @@ struct RoundObserver {
             !e.myControls && e.turn != .me
             && (e.turn != nil || e.played.contains { $0.key != .me && consumed[$0.key] != $0.value })
         switch sent.command {
+        case .choice: return  // 叫抢和同时加倍在 advanceContest 中按座位核对
         case .bid(let v):
             if let b = e.bids[.me], b != v { throw RoundError("实际叫分与点击不符") }
             if !e.bidding
@@ -246,6 +293,13 @@ struct RoundObserver {
         self = candidate
     }
 
+    func waitingReason(_ e: Evidence) -> String {
+        if round.phase == .play, round.next == .me, !e.myControls, e.hand.count < round.hand.count {
+            return "正在核对出牌动画"
+        }
+        return "等待同一手牌或余量确认"
+    }
+
     // 关键帧可以先推进局面并启动推理。若出牌同时有独立的余量变化佐证，
     // 不必等下一幅完全一样的桌面；没有余量时仍需该座位的牌面在相邻帧重复。
     mutating func ingest(
@@ -253,6 +307,52 @@ struct RoundObserver {
     ) throws -> Bool {
         let before = round
         var candidate = self
+        // 飞出的牌会暂时压住仍在手里的牌角。第一幅非法差集既不能扣牌，也无需请用户校正。
+        if live, before.phase == .play, before.next == .me, !e.myControls, e.turn == nil,
+            !e.dragging, !e.settlement, !e.hand.isEmpty, e.hand.count < before.hand.count,
+            e.played[.me] == nil, previous?.hand != e.hand, e.issue.isEmpty,
+            let diff = Pack.removing(e.hand, from: before.hand), !before.safePlay(diff)
+        {
+            return false
+        }
+        if live, before.phase == .end, let previous, e.playing, previous.playing,
+            !e.settlement, !e.hand.isEmpty, previous.hand == e.hand, previous.remaining == e.remaining,
+            e.hand != before.hand || e.bottom != before.bottom
+        {
+            // 固定地主场可能跳过整个叫牌阶段。结算后再次出现稳定的本家操作行才换局。
+            var fresh = RoundObserver()
+            if try fresh.ingest(e, previous: previous, sent: nil, live: true), fresh.round.phase == .play {
+                self = fresh
+                return true
+            }
+            return false
+        }
+        // 若两帧都已回到本家、桌面张数真的减少且当前目标可验证，旧提交已经不能重发。
+        // 优先按完整一轮追补，跨过多轮时保留公开牌面，不让上一手的回执占用新的倒计时。
+        if live, let sent, sent.before == before, let previous,
+            sent.command == .play || sent.command == .pass, before.phase == .play,
+            before.next == .me, e.remaining != before.remaining,
+            candidate.resumeFromTable(e, previous: previous)
+        {
+            if let actual = Pack.removing(e.hand, from: before.hand), actual == sent.cards,
+                before.safePlay(actual)
+            {
+                var exact = self
+                if (try? exact.round.play(actual)) != nil {
+                    exact.consumed[.me] = actual
+                    if actual.isEmpty { exact.round.inferredPasses.insert(before.plays.count) }
+                    if (try? exact.advance(e, sent: nil)) != nil, exact.round.hand == e.hand,
+                        exact.round.remaining == e.remaining, exact.round.next == .me,
+                        exact.round.rival == candidate.round.rival, exact.block(e) == nil
+                    {
+                        candidate = exact
+                        candidate.consumed = e.played
+                    }
+                }
+            }
+            self = candidate
+            return true
+        }
         // 一手顺子飞向桌面时，第一张会先落到出牌区。若它恰是手牌差集的一部分，
         // 等下一帧再确认整手，不把动画中的单张当作一手，也不报牌史冲突。
         if live, !e.settlement, !e.dragging, !e.myControls, before.phase == .play,
@@ -301,7 +401,9 @@ struct RoundObserver {
             candidate = self
             guard candidate.resumeFromTable(e, previous: previous) else { return false }
         } else if live, sent == nil, let previous {
-            if candidate.round.phase == .waiting {
+            if candidate.round.phase == .waiting
+                || (candidate.round.phase != .play && candidate.round.phase != .end && e.playing)
+            {
                 _ = candidate.resumeFromTable(e, previous: previous)
             } else if candidate.round == before, before.phase == .play, e.turn == .me, e.playing,
                 e.hand == previous.hand, e.remaining == previous.remaining,
@@ -340,6 +442,13 @@ struct RoundObserver {
                         return false
                     }
                 }
+            }
+        }
+        // 从中盘接入时，当前操作行上方的“不出”可能来自上一轮。把已和余量
+        // 对齐的可见气泡标记为已消费，出牌回执里的残影不能再替下家过一次。
+        if after.phase == .play, after.next == .me, e.playing, e.turn == .me, after.hand == e.hand {
+            for seat in [Seat.left, .right] where e.remaining[seat] == after.remaining[seat] {
+                if let action = e.played[seat] { candidate.consumed[seat] = action }
             }
         }
         self = candidate
@@ -417,12 +526,21 @@ struct RoundObserver {
         else { return false }
         for f in [previous, e] {
             guard f.issue.isEmpty, !f.managed, !f.dragging, !f.settlement, f.turn == .me,
-                f.rowEnabled, f.offered.contains(.play) || f.forcedPass, f.offered.contains(.pass),
+                f.rowEnabled, f.offered.contains(.play) || f.forcedPass,
+                f.offered.contains(.pass) || f.soloLead,
                 !f.bidding, !f.doubling
             else { return false }
         }
         let bottom = e.bottom.isEmpty && attached ? round.bottom : e.bottom
-        guard bottom.count == 3, !attached || round.bottom.isEmpty || bottom == round.bottom else {
+        let overSeventeen = Seat.allCases.filter { (e.remaining[$0] ?? 0) > 17 }
+        let owner = round.landlord ?? e.landlord ?? (overSeventeen.count == 1 ? overSeventeen.first : nil)
+        // 投屏可能看不到底牌栏。此时只在地主身份有依据、三家牌量和当前要压的牌
+        // 都已核对时续接。身份和底牌同时缺失时不把两层假设叠加起来操作。
+        guard bottom.count == 3 || (bottom.isEmpty && owner != nil),
+            !attached || round.bottom.isEmpty || bottom == round.bottom,
+            previous.landlord == nil || owner == nil || previous.landlord == owner,
+            e.landlord == nil || owner == e.landlord
+        else {
             return false
         }
         if attached {
@@ -432,7 +550,9 @@ struct RoundObserver {
                 e.landlord == nil || round.landlord == nil || e.landlord == round.landlord
             else { return false }
         } else {
-            guard e.hand.count <= 16, left + right + e.hand.count < 50 else { return false }
+            guard left + right + e.hand.count < 54,
+                owner != nil || (e.hand.count <= 16 && left + right + e.hand.count < 50)
+            else { return false }
         }
         var counts = e.remaining
         var leader = Seat.me
@@ -458,7 +578,6 @@ struct RoundObserver {
         } else if e.played.values.contains(where: { !$0.isEmpty }) {
             return false
         }
-        let owner = round.landlord ?? e.landlord
         var spent = round.snapshot?.spent ?? Array(repeating: [String](), count: 3)
         if attached {
             for seat in Seat.allCases {
@@ -631,8 +750,143 @@ struct RoundObserver {
         return false
     }
 
+    // 同一张画面可能同时保留两家的上一条宣告。仅记录实读动作，不能将抢地主
+    // 折算为某一次真实叫分，也不能因未见最后一声“不抢”就永久停在开局。
+    private mutating func advanceContest(_ e: Evidence, sent: SentMove?) throws -> Bool {
+        let starts = e.offer == .call || e.offer == .rob
+        let visible = e.declarations.contains { $0.choice != .stake }
+        let opening = e.hand.count == 17 && !e.playing && e.bottom.isEmpty && (starts || visible)
+        if opening,
+            round.phase == .end
+                || ((round.phase == .play || round.mode == "auction") && round.initial != e.hand && starts)
+        {
+            replace(RoundState())
+        }
+        if opening, round.phase == .waiting {
+            round = RoundState(first: e.declarations.first?.seat ?? .me, initial: e.hand, mode: "auction")
+        }
+        guard
+            round.mode == "auction" || e.offer == .stake || round.offer == .stake
+                || (round.isContest && round.plays.isEmpty && !e.declarations.isEmpty)
+        else { return false }
+        if !round.plays.isEmpty { return false }
+        // 对手动画可能在一次采集间隔内结束，直接从“叫”跳到“抢”。
+        // 先核实之前一次已投递的选择，再载入当前按钮，避免覆盖上一轮回执。
+        if let sent, case .choice(let kind, let v) = sent.command,
+            sent.before == round, e.offer != kind,
+            e.declarations.contains(where: { $0.seat == .me && $0.choice == kind }) || e.playing
+                || (kind != .stake && e.bottom.count == 3) || (kind == .call && e.offer == .rob)
+                || e.turn == .right || e.turn == .left
+        {
+            let actual = e.declarations.first { $0.seat == .me && $0.choice == kind }
+            round.record(actual ?? Declaration(seat: .me, choice: kind, value: v))
+            round.offer = nil
+        }
+        if round.mode == "auction", starts, e.hand == round.initial { round.offer = e.offer }
+        // 其他两人可在同一倒计时内先后选择加倍。暂存其宣告，不能由此重建本家的
+        // 操作机会，更不能清除正在等回执的请求并再点一次。
+        if e.offer != .stake {
+            for item in pendingStakes { round.record(item) }
+            pendingStakes = []
+        }
+        for event in e.declarations where event.choice != .stake || round.landlord != nil || e.bottom.count == 3
+        {
+            if event.choice == .stake, e.offer == .stake, event.seat != .me {
+                if !pendingStakes.contains(event) { pendingStakes.append(event) }
+                continue
+            }
+            if event.seat == .me && event.choice == e.offer { continue }
+            round.record(event)
+            if event.seat == .me && event.choice == round.offer { round.offer = nil }
+        }
+        if round.mode == "auction", !starts, !e.myControls, e.turn == .right || e.turn == .left {
+            round.offer = nil
+        }
+        if round.mode == "auction" || (e.offer == .stake && round.phase != .play && round.offer == nil) {
+            var opening = e
+            opening.offered = []
+            opening.enabled = []
+            opening.doubles = [:]
+            if e.hand.count == 20, round.initial.count == 17,
+                let extra = Pack.removing(round.initial, from: e.hand)
+            {
+                if !e.bottom.isEmpty && e.bottom != extra { throw RoundError("取底差集与三张底牌不一致") }
+                opening.bottom = extra
+            }
+            // 同时加倍一定发生在取底之后、第一次出牌之前。头像动效可能遮住一侧余量。
+            // 仅当亮底、地主与手牌张数相符时补齐缺失项，任何实读冲突都保留。
+            if e.offer == .stake, opening.bottom.count == 3, e.played.isEmpty,
+                let lord = e.landlord ?? (e.hand.count == 20 ? Seat.me : nil),
+                e.hand.count == (lord == .me ? 20 : 17)
+            {
+                for side in [Seat.left, .right] where opening.remaining[side] == nil {
+                    opening.remaining[side] = lord == side ? 20 : 17
+                }
+            }
+            if let lord = openingCounts(opening),
+                opening.bottom.count == 3 || (e.playing && canStartWithoutKitty(e, lord: lord))
+            {
+                guard opening.landlord == nil || opening.landlord == lord else {
+                    throw RoundError("地主标记与起手张数不符")
+                }
+                opening.landlord = lord
+                if e.playing {
+                    opening.offered = e.offered
+                    opening.enabled = e.enabled
+                }
+                let announced = round.declarations
+                let previousHand = round.initial
+                if round.mode == "bid123", round.landlord == lord, round.phase == .reveal,
+                    opening.bottom.count == 3
+                {
+                    try round.reveal(opening.bottom)
+                } else {
+                    try beginPlay(opening)
+                }
+                if !previousHand.isEmpty && previousHand.count == 17 && round.initial != previousHand {
+                    throw RoundError("取底后手牌与起手记录不符")
+                }
+                round.declarations = announced
+            }
+        }
+        if round.mode == "auction" { return true }
+        if e.offer == .stake && round.landlord != nil && round.bottom.count == 3 {
+            if !round.declarations.contains(where: { $0.seat == .me && $0.choice == .stake }) {
+                round.offer = .stake
+            }
+            return true
+        }
+        if round.offer == .stake {
+            if e.playing || e.declarations.contains(where: { $0.choice == .stake && $0.seat == .me })
+                || e.played.values.contains(where: { !$0.isEmpty }) || e.turn != nil
+            {
+                round.offer = nil
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
     private mutating func advance(_ e: Evidence, sent: SentMove?) throws {
         if e.settlement {
+            // 末手有时被“胜利”动效遮住。本人为地主、能整手领出且两对手牌量未变，
+            // 或仅剩一张直接进入个人结算时，才能按剩余手牌还原，始终标记为推断。
+            let verifiedFinish =
+                e.finisher == .me
+                && [Seat.left, .right].allSatisfy {
+                    e.remaining[$0] != nil && e.remaining[$0] == round.remaining[$0]
+                }
+            if round.phase == .play, round.landlord == .me, round.next == .me, e.hand.isEmpty,
+                verifiedFinish || (e.personalWin && round.hand.count == 1),
+                round.rival.isEmpty, e.played[.me] == nil, round.safePlay(round.hand)
+            {
+                let last = round.hand
+                try round.play(last)
+                round.inferredPlays.insert(round.plays.count - 1)
+                round.ended = true
+                return
+            }
             // 王炸后两家都不能跟。JJ 有时直接跳到末张胜利动画，不会显示两个“不出”气泡。
             // 只在剩余手牌与最后公开的出牌完全吻合时补齐这段强制轮转。
             if round.phase == .play, e.hand.isEmpty, !round.hand.isEmpty, e.played[.me] == round.hand,
@@ -659,6 +913,16 @@ struct RoundObserver {
             return
         }
         if !e.issue.isEmpty { throw RoundError(e.issue) }
+        // 重玩同一副牌时起手点数可能完全相同，结算页也可能被跳过。完整的本家叫牌行、
+        // 17 张起手和未亮底共同证明换局，孤立的“不叫”气泡不能清掉正在跟踪的牌史。
+        if round.phase == .play, !round.plays.isEmpty || round.snapshot != nil,
+            e.bidding, e.rowEnabled, !e.enabled.isEmpty, e.turn == .me, !e.managed, !e.dragging,
+            e.hand.count == 17, e.bottom.isEmpty, e.landlord == nil, e.played.isEmpty,
+            e.remaining.values.allSatisfy({ $0 == 17 })
+        {
+            replace(RoundState())
+        }
+        if try advanceContest(e, sent: sent) { return }
         if (e.bidding || !e.bids.isEmpty) && e.hand.count == 17
             && (round.phase == .end
                 || (round.phase == .play && !round.plays.isEmpty && round.initial != e.hand))
@@ -781,6 +1045,11 @@ struct RoundObserver {
         if e.dragging { return "检测到手动拖选，松开后继续" }
         if e.managed { return "客户端托管中，仍在记牌" }
         if round.phase == .waiting { return "等待清晰的手牌、余量和本家操作按钮" }
+        // “只接管出牌”也覆盖亮底前出现的单个加倍键。
+        if e.rules == .play && (round.phase != .play || e.bidding || e.doubling) {
+            return "已选择只接管出牌，继续记录开局"
+        }
+        if round.mode == "auction" && round.offer == nil { return "等待叫抢结果和三家余量" }
         if round.phase == .reveal {
             if e.coveredDouble && round.blindOffer && round.hand == e.hand { return nil }
             if e.playing || !e.played.isEmpty {
@@ -788,6 +1057,13 @@ struct RoundObserver {
                 return "正在核对底牌与三家余量"
             }
             return "等待翻开三张底牌"
+        }
+        if let offer = round.offer {
+            guard e.offer == offer, e.hand == round.hand, e.rowEnabled,
+                e.offered.contains(.choice(offer, 0)), e.offered.contains(.choice(offer, 1))
+            else { return "等待" + offer.title + "按钮" }
+        } else if e.offer != nil {
+            return "等待叫抢和加倍记录同步"
         }
         guard e.hand == round.hand else {
             if e.hand.count == round.hand.count { return "手牌点数有变化，正在复核" }
@@ -799,10 +1075,10 @@ struct RoundObserver {
             let s = (round.next ?? .me).next(offset)
             guard let n = e.remaining[s], n != round.remaining[s] else { continue }
             if let prior = round.remaining[s], n < prior, e.played[s] == nil {
-                return s.label + "少了 \(prior-n) 张，正在读取桌面牌"
+                return s.label + "余量减少 \(prior-n) 张，正在读取桌面牌"
             }
             if let prior = round.remaining[s], let shown = e.played[s], prior > n + shown.count {
-                return s.label + "少了 \(prior-n) 张，桌面显示 \(shown.count) 张。正在回查前后出牌"
+                return s.label + "余量减少 \(prior-n) 张，桌面显示 \(shown.count) 张。正在回查前后出牌"
             }
             return s.label + "余量变化，正在等待牌面和轮次同步"
         }

@@ -17,7 +17,41 @@ enum Replay {
         var point: [CGFloat]?
     }
 
-    static func run(_ directory: URL) throws {
+    // 可选地复原手动框选的模拟器侧栏和操作行。只解码用户配置和帧名，绝不读取
+    // 自动检测的布局、手牌、出牌、模型回包或点击记录作为答案。
+    private struct RecordedFrame: Decodable {
+        struct Options: Decodable {
+            let layoutPreference: TableLayout?
+            let rules: RuleChoice?
+            let regions: [String: [CGFloat]]
+        }
+        let event: String
+        let image: String?
+        let scene: Options?
+    }
+
+    private static func savedOptions(in folder: URL) throws -> [String: TablePreset] {
+        let log = folder.appendingPathComponent("events.jsonl")
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        var result = [String: TablePreset]()
+        let bytes = try Data(contentsOf: log, options: .mappedIfSafe)
+        for line in bytes.split(separator: 10) {
+            let entry = try decoder.decode(RecordedFrame.self, from: line)
+            guard entry.event == "frame", let image = entry.image, let opts = entry.scene else { continue }
+            let areas = try opts.regions.mapValues { field -> CGRect in
+                guard field.count == 4, field[2] > 0, field[3] > 0 else { throw RoundError("无效的框选区域") }
+                return CGRect(x: field[0], y: field[1], width: field[2], height: field[3])
+            }
+            let profile = TableProfile(layout: opts.layoutPreference ?? .auto, rules: opts.rules ?? .auto)
+            let preset = TablePreset(name: "复盘", profile: profile, areas: areas)
+            guard preset.valid, result[image] == nil else { throw RoundError("框选区域无效或图片记录重复") }
+            result[image] = preset
+        }
+        return result
+    }
+
+    static func run(_ directory: URL, savedLayout: Bool = false) throws {
         let fm = FileManager.default
         let frames = directory.appendingPathComponent("frames", isDirectory: true)
         let base = fm.fileExists(atPath: frames.path) ? frames : directory
@@ -31,6 +65,10 @@ enum Replay {
             return props.isRegularFile == true && props.isSymbolicLink != true
         }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         guard !files.isEmpty else { throw RoundError("没有找到可回放的帧") }
+        let options = savedLayout ? try savedOptions(in: base.deletingLastPathComponent()) : [:]
+        if savedLayout && files.contains(where: { options["frames/" + $0.lastPathComponent] == nil }) {
+            throw RoundError("采样记录与图片不匹配，请检查局目录或移除 --saved-layout")
+        }
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -39,19 +77,30 @@ enum Replay {
         var observer = RoundObserver()
         var lastRequest: MoveRequest?
         var lastReply: MoveReply?
+        var excluded: String?
         var serial = 0
         for path in files {
             try autoreleasepool {
                 var report = Report(frame: path.lastPathComponent)
                 if let image = Photo.decode(path) {
+                    let preset = options["frames/" + path.lastPathComponent]
+                    let areas = preset?.areas ?? [:]
                     let start = ProcessInfo.processInfo.systemUptime
                     let scene = Scene.read(
-                        image, expected: observer.round.remaining[.me], cache: handCache,
-                        knownHand: observer.round.hand)
+                        image, regions: areas, expected: observer.round.remaining[.me], cache: handCache,
+                        knownHand: observer.round.hand, profile: preset?.profile ?? TableProfile())
                     report.recognitionMS = Int(1000 * (ProcessInfo.processInfo.systemUptime - start))
-                    report.scene = SampleScene(scene, regions: [:])
+                    report.scene = SampleScene(scene, regions: areas)
                     let before = observer.round
                     do {
+                        if let restricted = scene.facts.unsupportedMode { excluded = restricted }
+                        if let reason = excluded {
+                            observer = RoundObserver()
+                            lastRequest = nil
+                            lastReply = nil
+                            if scene.facts.settlement { excluded = nil }
+                            throw RoundError(reason + " · 不使用普通场模型")
+                        }
                         let applied = try observer.ingest(
                             scene.facts, previous: previous?.facts, sent: nil, live: true)
                         if before != observer.round {
@@ -59,7 +108,7 @@ enum Replay {
                             lastReply = nil
                         }
                         if !applied {
-                            report.status = "等待同一手牌或余量确认"
+                            report.status = observer.waitingReason(scene.facts)
                         } else if let hold = observer.block(scene.facts) {
                             report.status = hold
                         } else if var req = observer.round.request {

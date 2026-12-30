@@ -13,11 +13,16 @@ struct DeskView: View {
     private struct HandSnapshot: Identifiable {
         let id = UUID()
         let ranks: [String]
+        let bottom: [String]
+        let owner: Seat?
+        let preferred: TableChoice?
+        let bids: [Int]
     }
     @ObservedObject var desk: Desk
     @AppStorage("showDetectionBoxes") private var showBoxes = false
     @State private var editing: Int?
     @State private var confirmForget = false
+    @State private var showProfile = false
     @State private var replacementStarted = false
     @State private var openingHand: HandSnapshot?
 
@@ -67,7 +72,7 @@ struct DeskView: View {
                         }
                         hand
                     }
-                    PlayPanel(desk: desk)
+                    if desk.singleWild { WildcardPanel(desk: desk) } else { PlayPanel(desk: desk) }
                 }
             }
         }
@@ -109,7 +114,14 @@ struct DeskView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        GeometryReader { geo in
+            headerRow(compact: geo.size.width < 1080 && (desk.image != nil || desk.live))
+        }.frame(height: 43)
+    }
+
+    // 最小窗口下把导入与已授权状态收为图标，给玩法名称、采样状态和当前窗口留出空间。
+    private func headerRow(compact: Bool) -> some View {
+        HStack(spacing: compact ? 8 : 10) {
             Image(nsImage: NSApplication.shared.applicationIconImage)
                 .resizable().interpolation(.high).frame(width: 43, height: 43)
             Text("DouKing").font(.system(size: 23, weight: .bold, design: .rounded))
@@ -124,24 +136,42 @@ struct DeskView: View {
                 .help(desk.status)
             if desk.warming {
                 ProgressView().controlSize(.small)
-                Text("识别预热中").font(.caption).foregroundStyle(Felt.slate).fixedSize()
+                if !compact { Text("识别预热中").font(.caption).foregroundStyle(Felt.slate).fixedSize() }
             }
             Spacer(minLength: 4)
             Button {
-                desk.showingPermission = true
+                showProfile.toggle()
             } label: {
                 Label(
-                    desk.clickAllowed ? "点击已授权" : "点击待授权",
-                    systemImage: desk.clickAllowed ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
+                    desk.image == nil || compact ? "玩法与布局" : desk.tableTitle, systemImage: "rectangle.3.group"
                 )
-                .foregroundStyle(desk.clickAllowed ? Felt.pine : Color(red: 0.62, green: 0.32, blue: 0.03))
+                .fixedSize()
+            }.buttonStyle(DeskButton()).help("选择叫牌规则、窗口布局或框选投屏中的整张牌桌")
+                .popover(isPresented: $showProfile, arrowEdge: .bottom) { TableOptions(desk: desk) }
+            Button {
+                desk.showingPermission = true
+            } label: {
+                if compact && desk.clickAllowed {
+                    Label("点击已授权", systemImage: "checkmark.shield.fill").labelStyle(.iconOnly)
+                } else {
+                    Label(
+                        desk.clickAllowed ? "点击已授权" : "点击待授权",
+                        systemImage: desk.clickAllowed ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
+                    )
+                    .foregroundStyle(desk.clickAllowed ? Felt.pine : Color(red: 0.62, green: 0.32, blue: 0.03))
+                }
             }
             .buttonStyle(DeskButton()).fixedSize()
             .help("检查当前应用的自动操作权限")
             SampleControls(desk: desk).fixedSize()
             if desk.image != nil || desk.live {
-                Button(action: desk.load) { Label("导入截图", systemImage: "photo") }
-                    .buttonStyle(DeskButton()).fixedSize()
+                Button(action: desk.load) {
+                    if compact {
+                        Label("导入截图", systemImage: "photo").labelStyle(.iconOnly)
+                    } else {
+                        Label("导入截图", systemImage: "photo")
+                    }
+                }.buttonStyle(DeskButton()).fixedSize().help("导入截图")
                 Button(action: desk.choose) {
                     Label(desk.live ? "切换窗口" : "连接窗口", systemImage: "macwindow")
                 }.buttonStyle(DeskButton(primary: true)).fixedSize()
@@ -166,11 +196,15 @@ struct DeskView: View {
             }
             Toggle("识别框", isOn: $showBoxes).toggleStyle(.checkbox).tint(Felt.pine)
             Picker("框选", selection: $desk.focusBand) {
+                Text("整张牌桌").tag("board")
                 Text("手牌").tag("hand")
                 Text("左家出牌").tag("left")
                 Text("右家出牌").tag("right")
                 Text("本家出牌").tag("me")
                 Text("三张底牌").tag("bottom")
+                Text("左家余量").tag("leftCount")
+                Text("右家余量").tag("rightCount")
+                Text("操作按钮行").tag("controls")
             }.fixedSize()
                 .help("选择目标，在预览内拖出框选区域")
             if desk.region != nil {
@@ -219,10 +253,14 @@ struct DeskView: View {
                     .font(.system(size: 13))
                     .lineLimit(1).foregroundStyle(Felt.slate)
                     .help(desk.note)
-                if [17, 20].contains(desk.cards.count) {
+                if [17, 20].contains(desk.cards.count), !desk.singleWild, desk.unsupportedMode == nil {
                     Button {
                         if desk.live && !desk.paused { desk.togglePause() }
-                        openingHand = HandSnapshot(ranks: desk.cards.map(\.rank))
+                        openingHand = HandSnapshot(
+                            ranks: desk.cards.map(\.rank),
+                            bottom: desk.round.bottom.isEmpty ? desk.detectedBottom : desk.round.bottom,
+                            owner: desk.round.landlord, preferred: desk.round.offer,
+                            bids: desk.round.phase == .bid && desk.round.next == .me ? desk.round.bids : [])
                     } label: {
                         Label("起手分析", systemImage: "suit.spade.fill")
                             .foregroundStyle(Felt.pine).font(.system(size: 13, weight: .semibold))
@@ -230,7 +268,9 @@ struct DeskView: View {
                     .buttonStyle(.plain)
                     .disabled(desk.cards.contains { $0.rank == "?" })
                     .popover(item: $openingHand) { snapshot in
-                        OpeningView(ranks: snapshot.ranks)
+                        OpeningView(
+                            ranks: snapshot.ranks, bottom: snapshot.bottom,
+                            owner: snapshot.owner, preferred: snapshot.preferred, bids: snapshot.bids)
                     }
                 }
             }
@@ -305,6 +345,7 @@ struct DeskView: View {
         }
         .frame(width: 230)
         .padding(14)
+        .background(Felt.paper)
     }
 
     private func tile(_ card: RankHit, width: CGFloat) -> some View {
@@ -405,6 +446,7 @@ private struct SampleDetails: View {
         .fixedSize(horizontal: false, vertical: true)
         .frame(width: 316, alignment: .leading)
         .padding(17)
+        .background(Felt.paper)
         .foregroundStyle(Felt.ink)
     }
 }
@@ -441,6 +483,9 @@ private struct Preview: View {
                 Image(decorative: image, scale: 1).resizable()
                     .frame(width: size.width, height: size.height)
                 if showBoxes {
+                    if desk.boardRect != TableSpace.unit {
+                        mark(desk.boardRect, size: size, color: Felt.gold, dashed: true)
+                    }
                     ForEach(Array(desk.cards.enumerated()), id: \.offset) { _, hit in
                         mark(hit.box, size: size, color: hit.rank == "?" ? .orange : .mint)
                     }
@@ -494,5 +539,100 @@ private struct Preview: View {
             .frame(width: rect.width, height: rect.height)
             .offset(x: rect.minX, y: rect.minY)
             .allowsHitTesting(false)
+    }
+}
+
+private struct TableOptions: View {
+    @State private var name = ""
+    @State private var remove: TablePreset?
+    @ObservedObject var desk: Desk
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("玩法与布局", systemImage: "rectangle.3.group").font(.headline)
+                Spacer()
+                Text(desk.tableTitle).font(.caption.weight(.semibold)).foregroundStyle(Felt.pine)
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(Felt.pine.opacity(0.08), in: Capsule())
+            }
+            Picker(
+                "窗口布局",
+                selection: Binding(
+                    get: { desk.profile.layout },
+                    set: {
+                        desk.configure(TableProfile(layout: $0, rules: desk.profile.rules))
+                    })
+            ) {
+                ForEach(TableLayout.allCases) { item in Text(item.label).tag(item) }
+            }
+            Picker(
+                "三人玩法",
+                selection: Binding(
+                    get: { desk.profile.rules },
+                    set: {
+                        desk.configure(TableProfile(layout: desk.profile.layout, rules: $0))
+                    })
+            ) {
+                ForEach(RuleChoice.allCases) { item in Text(item.label).tag(item) }
+            }
+            Divider()
+            Label("投屏和模拟器", systemImage: "rectangle.on.rectangle")
+                .font(.subheadline.weight(.semibold))
+            Text("对称黑边会自动裁去。若窗口内还有侧栏或其他内容，可框选整张牌桌，保留两侧头像、底牌和全部按钮。")
+                .fixedSize(horizontal: false, vertical: true)
+            if desk.image != nil {
+                HStack {
+                    Button("框选整张牌桌") {
+                        desk.focusBand = "board"
+                        dismiss()
+                    }
+                    if desk.regions["board"] != nil {
+                        Button("恢复自动范围") {
+                            desk.focusBand = "board"
+                            desk.setRegion(nil)
+                        }
+                    }
+                }
+            }
+            HStack {
+                TextField("配置名称", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                Button(desk.presets.contains(where: { $0.name == name }) ? "更新配置" : "保存配置") {
+                    desk.savePreset(name)
+                    name = ""
+                }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.count > 32)
+            }
+            if !desk.presets.isEmpty {
+                HStack {
+                    Menu("载入配置") {
+                        ForEach(desk.presets) { p in
+                            Button(p.name) {
+                                desk.applyPreset(p)
+                                dismiss()
+                            }
+                        }
+                    }
+                    Menu("移除配置") {
+                        ForEach(desk.presets) { p in Button(p.name) { remove = p } }
+                    }
+                }
+            }
+            Text(
+                desk.singleWild
+                    ? "单癞子仅列出能组成的牌型。请在牌桌右侧选择本局癞子，结算后需重新选择。"
+                    : "适用于三人单副牌。叫抢和同时加倍为模型估计，不点击明牌、超级加倍或付费入口。不洗牌场按普通牌型核验。"
+            )
+            .font(.caption).foregroundStyle(Felt.slate).fixedSize(horizontal: false, vertical: true)
+            if desk.live {
+                Text("更换玩法或框选整桌会重建本局并关闭自动操作。").font(.caption).foregroundStyle(Felt.vermilion)
+            }
+        }.frame(width: 326).padding(18).foregroundStyle(Felt.ink).background(Felt.paper)
+            .alert(item: $remove) { preset in
+                Alert(
+                    title: Text("移除配置“" + preset.name + "”？"), message: Text("原图和对局记录会保留。"),
+                    primaryButton: .destructive(Text("移除")) { desk.removePreset(preset) },
+                    secondaryButton: .cancel(Text("取消")))
+            }
     }
 }

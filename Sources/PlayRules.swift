@@ -2,14 +2,14 @@ import Foundation
 
 /// 在记牌和执行模型动作之前，用 HyperDou 的单副牌规则检查牌型与跟牌关系。
 enum PlayRules {
-    private enum Kind {
+    enum Kind {
         case single, pair, triple, bomb, rocket
         case tripleSingle, triplePair, fourSingles, fourPairs
         case straight, pairRun, plane, planeSingles, planePairs
     }
 
-    private typealias Pattern = (kind: Kind, main: Int)
-    private static let order = ["3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A", "2", "小王", "大王"]
+    typealias Pattern = (kind: Kind, main: Int)
+    static let order = ["3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A", "2", "小王", "大王"]
 
     /// beating 由牌局跟踪器提供。连续两家不出后恢复自由领出，此时不能再过牌。
     static func legal(_ move: [String], beating: [String]) -> Bool {
@@ -51,7 +51,7 @@ enum PlayRules {
         return last < 12 && last - first + 1 == ranks.count
     }
 
-    private static func pattern(_ cards: [String]) -> Pattern? {
+    static func pattern(_ cards: [String]) -> Pattern? {
         guard (1...20).contains(cards.count) else { return nil }
         var count = [Int](repeating: 0, count: order.count)
         for card in cards {

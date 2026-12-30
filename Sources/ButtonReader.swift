@@ -54,13 +54,17 @@ enum ButtonReader {
     private static func command(_ text: String) -> Command? {
         switch text {
         case "不叫", "不叫分", "0分": return .bid(0)
+        case "叫地主", "叫牌", "叫": return .choice(.call, 1)
+        case "不叫地主": return .choice(.call, 0)
+        case "抢地主", "抢": return .choice(.rob, 1)
+        case "不抢地主", "不抢": return .choice(.rob, 0)
         case "1分", "一分": return .bid(1)
         case "2分", "二分": return .bid(2)
         case "3分", "三分": return .bid(3)
         case "不加倍": return .double(0)
         case "加倍", "加倍×2", "加倍x2", "加倍X2": return .double(1)
         case "出牌": return .play
-        case "不出", "不要", "要不起", "过牌", "不跟": return .pass
+        case "不出", "不要", "要不起", "过牌", "不跟", "过", "不要牌", "大不过": return .pass
         default: return nil
         }
     }
@@ -68,7 +72,7 @@ enum ButtonReader {
     private struct Label {
         let word: Word
         let text: String
-        let action: Command?
+        var action: Command?
         var x: CGFloat { word.box.midX }
         var y: CGFloat { word.box.midY }
         var h: CGFloat { word.box.height }
@@ -109,7 +113,9 @@ enum ButtonReader {
         return scoreLabels >= 3
     }
 
-    private static func hasBlockingPrompt(_ words: [Word], checkingManaged: Bool = false) -> Bool {
+    private static func hasBlockingPrompt(
+        _ words: [Word], checkingManaged: Bool = false, allowOptionalBoost: Bool = false
+    ) -> Bool {
         // 遮罩上可能还看得到原牌桌按钮。中部出现消费、广告或托管提示时整组操作无效。
         // 角落常驻的商城入口和领金币标记不用于判断这一手。
         let terms = [
@@ -123,6 +129,9 @@ enum ButtonReader {
                 return false
             }
             let value = clean(word.text)
+            // 普通加倍和不加倍之间可能另有消耗道具的按钮。只有精确命中的选项
+            // 才能从遮挡判断中排除，该选项本身永远不进入点击目标。
+            if allowOptionalBoost && value == "超级加倍" { return false }
             if checkingManaged && ["取消托管", "托管中"].contains(value) { return false }
             return terms.contains(where: value.contains)
         }
@@ -231,7 +240,24 @@ enum ButtonReader {
                 }
                 return n
             }
-            return ring(0.72) >= 18 && ring(1.40) <= 13
+            guard ring(0.72) >= 18 && ring(1.40) <= 13 else { return false }
+            // 橙色“提示”键的圆角也能通过内外圈检查。表盘中心必须有纵向连续分布的亮字，
+            // 不能把按钮的纯色留白当成红灯，抢在引擎返回前过牌。
+            var strokes = 0
+            for row in -5...5 {
+                let v = Int(cy + CGFloat(row) * radius / 10)
+                guard (0..<rows).contains(v) else { continue }
+                for col in -8...8 {
+                    let u = Int(cx + CGFloat(col) * radius / 16)
+                    guard (0..<width).contains(u) else { continue }
+                    let k = (v * width + u) * 4
+                    if p[k] > 198 && p[k + 1] > 174 && p[k + 2] > 119 {
+                        strokes += 1
+                        break
+                    }
+                }
+            }
+            return strokes >= 3
         }
 
         // 最后几秒中心变红，白色倒计时数字常被描边遮住。只检查已通过轮廓
@@ -320,7 +346,14 @@ enum ButtonReader {
         }
     }
 
-    private static func needRetry(_ labels: [Label]) -> Bool {
+    private static func needRetry(_ all: [Label], layout: TableLayout) -> Bool {
+        let labels = all.filter { layout != .compact || $0.y >= 0.45 }
+        if labels.contains(where: {
+            if case .choice = $0.action { return $0.inBand }
+            return false
+        }) && labels.filter(\.inBand).count >= 2 {
+            return false
+        }
         if labels.contains(where: { $0.inBand && ($0.isOptionalDouble || $0.text == "要不起") }) {
             return false
         }
@@ -333,8 +366,14 @@ enum ButtonReader {
     }
 
     // 取同一水平带内的操作，不把上下家宣告与本人这一轮的操作混在一起。
-    private static func actions(_ labels: [Label], strip: Strip, output: inout Buttons) -> Set<Int> {
-        let slots = labels.indices.filter { labels[$0].inBand }
+    private static func actions(_ labels: [Label], strip: Strip, output: inout Buttons, band: CGRect?) -> Set<
+        Int
+    > {
+        let slots = labels.indices.filter {
+            let label = labels[$0]
+            return label.inBand && (output.layout != .compact || label.y >= 0.45)
+                && (band?.contains(CGPoint(x: label.x, y: label.y)) ?? true)
+        }
         var best: [Int] = []
         for i in slots {
             let seed = labels[i]
@@ -346,13 +385,19 @@ enum ButtonReader {
             let family = Set(
                 commands.map { action -> Int in
                     switch action {
+                    case .choice: return 3
                     case .bid: return 0
                     case .double: return 1
                     case .pass, .play: return 2
                     }
                 })
             guard family.count == 1 else { continue }
-            if family.contains(0) {
+            if family.contains(3) {
+                guard case .choice(let kind, _) = commands.first,
+                    unique == [.choice(kind, 0), .choice(kind, 1)],
+                    row.allSatisfy({ strip.active(labels[$0]) && labels[$0].y >= 0.40 })
+                else { continue }
+            } else if family.contains(0) {
                 guard unique.contains(.bid(0)), commands.count >= 2 else { continue }
             } else if family.contains(1) {
                 if row.count == 1 {
@@ -393,10 +438,14 @@ enum ButtonReader {
             }
         }
         let row = best.map { labels[$0] }
-        if let pass = row.first(where: { $0.action == .pass }) {
+        if output.layout == .compact && !row.isEmpty {
+            compactClock(row, strip: strip, output: &output)
+        } else if let pass = row.first(where: { $0.action == .pass }) {
             output.forcedPass = pass.text == "要不起" && output.offered == [.pass] && output.targets[.pass] != nil
             let hint = row.first(where: { $0.isHint })
-            let cx = output.forcedPass ? pass.x - 0.14 : (pass.x + (hint?.x ?? pass.x + 0.266)) / 2
+            let distance = row.first(where: { $0.action == .play }).map { ($0.x - pass.x) * 0.57 }
+            let cx =
+                output.forcedPass ? pass.x - 0.14 : (pass.x + (hint?.x ?? pass.x + (distance ?? 0.266))) / 2
             let radius = CGFloat(strip.width) * 0.027
             if (0.32...0.49).contains(cx), output.rowEnabled, (0.47...0.73).contains(pass.y) {
                 // 仅取闹钟中心的一至两位数字。闹钟外圈有时会被 Vision 读成括号。
@@ -433,7 +482,50 @@ enum ButtonReader {
         return Set(best)
     }
 
-    private static func speaker(_ label: Label) -> Seat? {
+    // 紧凑牌桌的闹钟可能在“明牌”右侧、跟牌按钮中间或单个出牌键左侧。
+    // 以文字定位再核对白字和黄红色表盘。推算坐标只用于读时间，绝不用于点击。
+    private static func compactClock(_ row: [Label], strip: Strip, output: inout Buttons) {
+        guard output.rowEnabled, let seed = row.first else { return }
+        let pass = row.first { $0.action == .pass }
+        output.forcedPass = pass?.text == "要不起" && output.offered == [.pass] && output.targets[.pass] != nil
+        var centers = [CGFloat]()
+        if let factor = row.first(where: { $0.action == .choice(.stake, 1) }) {
+            centers.append(factor.x + 0.112)
+        }
+        if let pass { centers.append(pass.x + (output.forcedPass ? -0.11 : 0.11)) }
+        if let play = row.first(where: { $0.action == .play }) {
+            centers.append(play.x - (play.x > 0.645 ? 0.24 : 0.11))
+        }
+        if let low = row.map(\.x).min(), let high = row.map(\.x).max(), high > low {
+            centers.append((low + high) / 2)
+        }
+        let radius = CGFloat(strip.width) * 0.035
+        let hasStake = output.offered.contains(.choice(.stake, 1))
+        for cx in centers where (0.32...0.62).contains(cx) {
+            // 加倍阶段的闹钟从上方落下，中心可能比按钮低约半个半径。
+            for dy: CGFloat in hasStake ? [0.5, 0.1, -0.15] : [0.1, 0, -0.13, 0.25] {
+                let cy = seed.y + dy * radius / CGFloat(strip.height)
+                guard strip.clock(x: cx, y: cy, radius: radius) else { continue }
+                output.clockVisible = true
+                output.clockUrgent = output.clockUrgent || strip.redClock(x: cx, y: cy, radius: radius)
+                let seconds = output.words.compactMap { w -> Int? in
+                    guard abs(w.box.midX - cx) < 0.021, abs(w.box.midY - cy) < 0.035, w.box.width < 0.085,
+                        let n = Int(clean(w.text)), (1...30).contains(n)
+                    else { return nil }
+                    return n
+                }
+                output.secondsLeft =
+                    seconds.count == 1 ? seconds[0] : strip.clockNumber(x: cx, y: cy, radius: radius)
+                if output.secondsLeft != nil { return }
+            }
+        }
+    }
+
+    private static func speaker(_ label: Label, layout: TableLayout) -> Seat? {
+        if layout == .compact && (0.26...0.445).contains(label.y) {
+            if (0.11...0.42).contains(label.x) { return .left }
+            if (0.58...0.9).contains(label.x) { return .right }
+        }
         if (0.05...0.395).contains(label.y) {
             if (0.095...0.46).contains(label.x) { return .left }
             if (0.54...0.905).contains(label.x) { return .right }
@@ -466,17 +558,54 @@ enum ButtonReader {
         return words(scaled, region: box.applying(CGAffineTransform(scaleX: 1 / w, y: 1 / h)))
     }
 
-    static func read(_ image: CGImage) -> Buttons {
+    static func read(
+        _ image: CGImage, profile: TableProfile = TableProfile(), originalWords: [Word]? = nil,
+        band: CGRect? = nil
+    ) -> Buttons {
         var result = Buttons()
         guard image.width >= 200, image.height >= 120, image.width <= 4096, image.height <= 4096 else {
             return result
         }
-        result.words = words(image)
+        result.words = originalWords ?? words(image)
+        result.layout = profile.layout == .auto ? TableProfile.detect(words: result.words) : profile.layout
+        result.rules = profile.rules
         result.settlement = settlement(result.words)
+        let isCompact = result.layout == .compact
+        // 消耗道具的选项必须唯一且与两个普通选项同排。弹窗里的“超级加倍”仍阻止输入。
+        let boost = result.words.filter { clean($0.text) == "超级加倍" && (0.20...0.79).contains($0.box.midY) }
+        if isCompact, boost.count == 1, let item = boost.first, item.box.width < 0.23,
+            result.words.contains(where: { clean($0.text) == "不加倍" && abs($0.box.midY - item.box.midY) < 0.027 }
+            ),
+            !result.words.contains(where: { clean($0.text) == "加倍" && abs($0.box.midY - item.box.midY) < 0.027 }
+            )
+        {
+            // 飞入的地主帽可能被并到“加倍”后面。缩放重读整行，绝不截取长文本的前两个字。
+            let region = CGRect(x: 0.165, y: 0.448, width: 0.68, height: 0.19)
+            let reread = scaledWords(image, region: region, reference: 1280)
+            if !hasBlockingPrompt(reread, allowOptionalBoost: true),
+                reread.contains(where: { clean($0.text) == "超级加倍" && abs($0.box.midX - item.box.midX) < 0.025 }
+                ),
+                reread.contains(where: { clean($0.text) == "不加倍" && abs($0.box.midY - item.box.midY) < 0.027 })
+            {
+                result.words += reread.filter { clean($0.text) == "加倍" && $0.score >= 0.5 }
+            }
+        }
+        let allowBoost =
+            isCompact && boost.count == 1
+            && boost.allSatisfy { item in
+                let box = item.box
+                guard (0.45...0.73).contains(box.midY) else { return false }
+                let adjacent = result.words.filter { abs($0.box.midY - box.midY) < 0.027 }
+                let regular = adjacent.filter { clean($0.text) == "加倍" && !$0.box.intersects(box) }
+                let negative = adjacent.filter { clean($0.text) == "不加倍" && !$0.box.intersects(box) }
+                return regular.count == 1 && negative.count == 1 && !regular[0].box.intersects(negative[0].box)
+            }
+        let modal = hasBlockingPrompt(result.words, allowOptionalBoost: allowBoost)
+        result.blocked = modal && !result.managed
         if result.managed && !result.settlement {
             result.cancelManaged = managedButton(image, words: result.words)
         }
-        guard !result.settlement, !hasBlockingPrompt(result.words), let strip = Strip(image) else {
+        guard !result.settlement, !modal, let strip = Strip(image) else {
             return result
         }
         var labels = result.words.compactMap(Label.init)
@@ -490,15 +619,35 @@ enum ButtonReader {
                 labels.append(label)
             }
         }
-        if needRetry(labels) {
+        if let band, band.width > 0.12, band.height > 0.04 {
+            let row = scaledWords(image, region: band, reference: 1660)
+            if hasBlockingPrompt(row, allowOptionalBoost: allowBoost) {
+                result.blocked = true
+                return result
+            }
+            addLabels(row)
+        }
+        if needRetry(labels, layout: result.layout) {
             // 动画文字、牌面和按钮连成一行时，全图 OCR 容易漏掉绿色出牌键。
             // 仅在出现同组文字或本家倒计时时，单独按统一尺度读取操作带。
             if labels.contains(where: { $0.inBand })
                 || strip.clock(x: 0.40, y: 0.62, radius: CGFloat(strip.width) * 0.027)
             {
+                if isCompact {
+                    let region = CGRect(x: 0.165, y: 0.448, width: 0.68, height: 0.19)
+                    let group = scaledWords(image, region: region, reference: 1670)
+                    if hasBlockingPrompt(group, allowOptionalBoost: allowBoost) {
+                        result.blocked = true
+                        return result
+                    }
+                    addLabels(group)
+                }
                 let local = scaledWords(
                     image, region: CGRect(x: 0.08, y: 0.36, width: 0.84, height: 0.38), reference: 1600)
-                if hasBlockingPrompt(local) { return result }
+                if hasBlockingPrompt(local, allowOptionalBoost: allowBoost) {
+                    result.blocked = true
+                    return result
+                }
                 addLabels(local)
                 // 单个汉字的检测率不稳定。保留同一行的按钮作为上下文，再按较紧的区域重读。
                 if labels.contains(where: { $0.inBand && ($0.action == .pass || $0.isHint) }),
@@ -526,9 +675,34 @@ enum ButtonReader {
                     }
                 }
             }
-            if needRetry(labels) { addLabels(strip.reversedWords()) }
+            if needRetry(labels, layout: result.layout) { addLabels(strip.reversedWords()) }
         }
-        let buttons = actions(labels, strip: strip, output: &result)
+        let callRow = labels.first { $0.action == .choice(.call, 1) && $0.inBand && $0.y >= 0.40 }
+        let parallel = isCompact || profile.rules == .contest
+        let scores =
+            profile.rules == .score
+            || labels.contains { label in
+                if case .bid(let n) = label.action { return n > 0 }
+                return false
+            }
+        for i in labels.indices {
+            let l = labels[i]
+            if l.action == .bid(0), let callRow, abs(l.y - callRow.y) < 0.036 {
+                labels[i].action = .choice(.call, 0)
+            }
+            if case .double(let n) = l.action, parallel && !l.isOptionalDouble {
+                labels[i].action = .choice(.stake, n)
+            }
+        }
+        let buttons = actions(labels, strip: strip, output: &result, band: band)
+        // 宣告跟按钮分开，特别是出牌以后长期停留在角落的超级加倍徽章。
+        if isCompact
+            && result.words.contains(where: {
+                clean($0.text) == "超级加倍" && $0.box.midY > 0.83 && $0.box.midX < 0.35
+            })
+        {
+            result.declarations.append(Declaration(seat: .me, choice: .stake, value: 2))
+        }
         for (index, label) in labels.enumerated() where !buttons.contains(index) {
             // JJ 会在没有跟牌时由客户端直接过牌，气泡短暂出现在左下头像旁。
             // 只接收没有操作行、没有提示/出牌文字且尺寸小的气泡，避免把灰色按钮记成主动过牌。
@@ -540,10 +714,22 @@ enum ButtonReader {
                 result.passes.insert(.me)
                 continue
             }
-            guard let action = label.action, let seat = speaker(label) else { continue }
-            if seat == .me && label.inBand && strip.active(label) { continue }
+            guard let action = label.action, let seat = speaker(label, layout: result.layout) else { continue }
+            if seat == .me && label.inBand && strip.active(label) {
+                // 蓝色桌布也有高饱和度，只有中央独立宣告并且没有其他操作行才算动作。
+                guard isCompact, result.offered.isEmpty, abs(label.x - 0.5) < 0.086,
+                    (0.48...0.67).contains(label.y)
+                else { continue }
+            }
             switch action {
-            case .bid(let value): result.bids[seat] = value
+            case .choice(let kind, let v):
+                result.declarations.append(Declaration(seat: seat, choice: kind, value: v))
+            case .bid(let value):
+                if value == 0 && !scores && (profile.rules == .contest || isCompact) {
+                    result.declarations.append(Declaration(seat: seat, choice: .call, value: 0))
+                } else {
+                    result.bids[seat] = value
+                }
             case .double(let value): result.doubles[seat] = value
             case .pass: result.passes.insert(seat)
             case .play: break

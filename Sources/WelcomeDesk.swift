@@ -39,7 +39,7 @@ struct WelcomeDesk: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("连接斗地主牌桌").font(.system(size: short ? 33 : 40, weight: .bold))
                                     .foregroundStyle(.white)
-                                Text("选择游戏或投屏窗口，从叫分开始跟踪。\n自动记录三家出牌，轮到你时显示建议。")
+                                Text("选择游戏、模拟器或投屏窗口。\n从叫分或叫抢开始记牌，轮到你时显示建议。")
                                     .font(.system(size: 15, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.77)).lineSpacing(6)
                             }

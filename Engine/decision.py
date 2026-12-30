@@ -331,9 +331,9 @@ def partial_play(player, data):
     if not 0 <= 20 - fixed.total() <= len(remaining):
         raise Unavailable("地主初始牌数量不符")
     # 从合法的地主初始 20 张中抽取三张，包含地主已经打出的牌。每组还要经过
-    # 真实规则、手牌余量和两种暗牌分配核对；任何跨候选的分歧只显示建议。
+    # 真实规则、手牌余量和两种暗牌分配核对。实际可出的牌由手牌和当前跟牌目标决定。
     rng = random.Random(bytes([seat, landlord, *bids, *sorted(used.elements())]))
-    replies = []
+    candidates = []
     observed = set()
     for _ in range(30):
         pool = list(fixed.elements()) + rng.sample(remaining, 20 - fixed.total())
@@ -345,18 +345,13 @@ def partial_play(player, data):
         pos = parse(hypothesis)
         if pos.phase != 2:
             raise Unavailable("缺底牌时只做出牌估计")
-        replies.append(suggest(player, pos))
-        if len(replies) == 3:
+        candidates.append(pos)
+        if len(candidates) == 3:
             break
-    if len(replies) != 3:
+    if len(candidates) != 3:
         raise Unavailable("无法生成三组不同的合法底牌")
-    votes = Counter(tuple(r[2]) for r in replies)
-    top, count = votes.most_common(1)[0]
-    if count == 1:
-        raise Unavailable("三组底牌估计均不同，请框选三张底牌")
-    kind, value, ranks, text = next(r for r in replies if tuple(r[2]) == top)
-    return dict(ok=True, kind=kind, value=value, cards=ranks, text=f"{text} · 底牌估计 {count}/3",
-                consensus=(count == len(replies)))
+    target = next((m for m in reversed(history[-2:]) if m), [])
+    return recovered_choice(player, candidates, common_plays(hand, [target]))
 
 
 def common_plays(hand, targets):
@@ -465,8 +460,10 @@ def snapshot_play(player, data):
         raise Unavailable("恢复记录无效")
     played = [cards(row, "已知前缀", allow_pass=True) for row in prefix]
     hand = cards(data.get("hand"), "本家手牌")
-    bottom = cards(data.get("bottom"), "公开底牌")
-    if bottom.total() != 3 or hand.total() != current[0] or (leader + len(history)) % 3 != 0:
+    bottom = cards(data.get("bottom"), "公开底牌", allow_pass=True)
+    if bottom.total() not in (0, 3) or (not bottom and lord is None):
+        raise Unavailable("未读到底牌时需先确认地主座位")
+    if hand.total() != current[0] or (leader + len(history)) % 3 != 0:
         raise Unavailable("恢复画面与本家轮次不符")
     # 坐标始终为本人、右家、左家。先把后缀各手加回，核实接入时的三家张数。
     accounted = [hand.copy(), Counter(), Counter()]
@@ -514,13 +511,22 @@ def snapshot_play(player, data):
                 del pool[:need[s]]
             fixed = [base[s] + accounted[s] for s in range(3)]
             fixed[owner].update(kitty_pool[spend:])
-            fixed[owner] -= bottom
+            # 部分投屏会裁掉底牌栏。此时已知地主，只在其可能持有的 20 张中取三张，
+            # 这些点数仅用于本次推理，不能覆盖采样或记牌器中的未知底牌。
+            kitty = bottom
+            if not kitty:
+                rest = 20 - fixed[owner].total()
+                if not 0 <= rest <= len(pool):
+                    continue
+                initial = sorted(fixed[owner].elements()) + rng.sample(pool, rest)
+                kitty = Counter(rng.sample(initial, 3))
+            fixed[owner] -= kitty
             order = [(owner + i) % 3 for i in range(3)]
-            if any(f.total() > 17 for f in fixed) or sum(fixed, bottom) - DECK:
+            if any(f.total() > 17 for f in fixed) or sum(fixed, kitty) - DECK:
                 continue
             valid += 1
             yield Position(
-                "pure", (-owner) % 3, hand, [current[s] for s in order], bottom, [fixed[s] for s in order],
+                "pure", (-owner) % 3, hand, [current[s] for s in order], kitty, [fixed[s] for s in order],
                 [(2, (s - owner) % 3, move) for s, move in actions], 2,
                 ((leader - owner) % 3, [sorted(base[s].elements()) for s in order]),
             )
@@ -528,6 +534,63 @@ def snapshot_play(player, data):
             raise Unavailable("底牌和当前余量不能组成有效快照")
 
     return recovered_choice(player, positions(), legal)
+
+
+def contest_choice(player, data):
+    """仅在本地映射二选一叫抢和同时加倍，不把假设写入真实叫牌或出牌历史。"""
+    kind, seat = data.get("mode"), data.get("seat")
+    if kind not in ("call", "rob", "stake") or not integer(seat) or seat not in range(3):
+        raise Unavailable("叫抢或加倍座位无效")
+    if any(data.get(field) != [] for field in ("bids", "doubles", "plays")):
+        raise Unavailable("开局决策不能带入未核实的历史")
+    hand = cards(data.get("hand"), "手牌")
+    announcements = data.get("declarations", [])
+    if not isinstance(announcements, list) or len(announcements) > 12:
+        raise Unavailable("开局宣告无效")
+    for event in announcements:
+        if not isinstance(event, dict) or event.get("choice") not in ("call", "rob", "stake"):
+            raise Unavailable("开局动作不完整")
+        if any(not integer(event.get(k)) or event[k] not in range(3) for k in ("seat", "value")):
+            raise Unavailable("开局动作数值无效")
+        if event["choice"] != "stake" and event["value"] == 2:
+            raise Unavailable("叫抢值无效")
+    if kind in ("call", "rob"):
+        if seat != 0 or data.get("bottom") != [] or hand.total() != 17:
+            raise Unavailable("叫抢只能使用本家 17 张起手牌")
+        # Max 原生使用叫分。无人叫牌时按已见的不叫次数构造前序；
+        # 抢地主时分别测试一次、两次正向叫牌压力，要求模型仍愿意提高叫分。
+        if kind == "call":
+            passes = {e["seat"] for e in announcements if e["seat"] and e["choice"] == "call" and not e["value"]}
+            prefixes = [[0] * len(passes)]
+        else:
+            contested = any(e["choice"] == "rob" and e["value"] for e in announcements)
+            prefixes = [[1, 2]] if contested else [[1], [0, 1]]
+        results = []
+        for bids in prefixes:
+            pos = parse(dict(data, mode="bid123", seat=len(bids), bids=bids))
+            result = suggest(player, pos)
+            if result[0] != "bid":
+                raise Unavailable("叫抢阶段与模型不符")
+            results.append(result[1] > max(bids, default=0))
+        value = int(all(results))
+        label = ("不叫", "叫地主") if kind == "call" else ("不抢", "抢地主")
+    else:
+        # 只接受普通加倍和不加倍。模拟符合已知身份的顺序加倍信息集，
+        # 座位由真实地主旋转为 0；底牌和手牌保持不变，绝不点击道具。
+        if hand.total() != (20 if seat == 0 else 17) or cards(data.get("bottom"), "底牌").total() != 3:
+            raise Unavailable("需先确认地主、手牌和三张底牌")
+        prefixes = {1: [[]], 2: [[0], [1]], 0: [[0, 1], [1, 0], [1, 1]]}[seat]
+        results = []
+        for factors in prefixes:
+            pos = parse(dict(data, mode="full", bids=[3], doubles=factors))
+            result = suggest(player, pos)
+            if result[0] != "double":
+                raise Unavailable("加倍阶段与模型不符")
+            results.append(result[1] == 1)
+        value = int(sum(results) * 2 > len(results))
+        label = ("不加倍", "加倍")
+    return dict(ok=True, kind=kind, value=value, text=label[value], cards=[],
+                consensus=len(set(results)) == 1, votes=results.count(bool(value)), scenarios=len(results))
 
 
 def main():
@@ -545,6 +608,12 @@ def main():
                 if player is None:
                     player = load_player()
                 print(json.dumps({"id": req_id, "ok": True, "text": "Max ready"}), flush=True)
+                continue
+            if data.get("mode") in ("call", "rob", "stake"):
+                if player is None:
+                    player = load_player()
+                response = contest_choice(player, data)
+                print(json.dumps(dict(id=req_id, **response), ensure_ascii=False), flush=True)
                 continue
             if data.get("mode") == "snapshot" or data.get("alternatives") is not None:
                 if player is None:
