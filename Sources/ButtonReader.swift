@@ -438,6 +438,7 @@ enum ButtonReader {
             }
         }
         let row = best.map { labels[$0] }
+        output.rowWords = row.map { $0.word }
         if output.layout == .compact && !row.isEmpty {
             compactClock(row, strip: strip, output: &output)
         } else if let pass = row.first(where: { $0.action == .pass }) {
@@ -507,6 +508,8 @@ enum ButtonReader {
                 let cy = seed.y + dy * radius / CGFloat(strip.height)
                 guard strip.clock(x: cx, y: cy, radius: radius) else { continue }
                 output.clockVisible = true
+                output.clockBox = CGRect(x: cx, y: cy, width: 0, height: 0)
+                    .insetBy(dx: -radius / CGFloat(strip.width), dy: -radius / CGFloat(strip.height))
                 output.clockUrgent = output.clockUrgent || strip.redClock(x: cx, y: cy, radius: radius)
                 let seconds = output.words.compactMap { w -> Int? in
                     guard abs(w.box.midX - cx) < 0.021, abs(w.box.midY - cy) < 0.035, w.box.width < 0.085,
@@ -526,6 +529,35 @@ enum ButtonReader {
                 if output.secondsLeft != nil { return }
             }
         }
+    }
+
+    // 这里的字框已在本帧逐块匹配。重新读取当前画面的按钮颜色与表盘，
+    // 不沿用上一秒的数字、可点击标记或选牌状态。任何一个目标变化都退回全面识别。
+    static func recheck(_ frame: CGImage, prior: Buttons, clock: CGRect) -> Buttons? {
+        guard let strip = Strip(frame) else { return nil }
+        var fresh = prior
+        fresh.words.removeAll { word in
+            clock.contains(CGPoint(x: word.box.midX, y: word.box.midY)) || word.box.midY > 0.615
+        }
+        fresh.offered.removeAll()
+        fresh.targets.removeAll()
+        fresh.rowEnabled = false
+        fresh.clockBox = nil
+        fresh.clockVisible = false
+        fresh.clockUrgent = false
+        fresh.secondsLeft = nil
+        fresh.forcedPass = false
+        fresh.score = TableScore()
+        _ = actions(prior.rowWords.compactMap(Label.init), strip: strip, output: &fresh, band: nil)
+        guard fresh.rowEnabled, fresh.clockVisible, !fresh.clockUrgent, fresh.offered == prior.offered,
+            fresh.targets == prior.targets, fresh.forcedPass == prior.forcedPass,
+            let now = fresh.clockBox, abs(now.midX - clock.midX) < 0.007,
+            abs(now.midY - clock.midY) < 0.022,
+            let seconds = fresh.secondsLeft, seconds >= 5, let last = prior.secondsLeft,
+            seconds <= last, last - seconds <= 3
+        else { return nil }
+        fresh.reviewed = true
+        return fresh
     }
 
     private static func speaker(_ label: Label, layout: TableLayout) -> Seat? {
@@ -576,7 +608,8 @@ enum ButtonReader {
         result.words = originalWords ?? words(image)
         result.layout = profile.layout == .auto ? TableProfile.detect(words: result.words) : profile.layout
         result.rules = profile.rules
-        result.settlement = settlement(result.words)
+        result.score = TableScore.read(result.words, layout: result.layout)
+        result.settlement = result.score.hasColumns || settlement(result.words)
         let isCompact = result.layout == .compact
         // 消耗道具的选项必须唯一且与两个普通选项同排。弹窗里的“超级加倍”仍阻止输入。
         let boost = result.words.filter { clean($0.text) == "超级加倍" && (0.20...0.79).contains($0.box.midY) }
@@ -634,7 +667,14 @@ enum ButtonReader {
             }
             addLabels(row)
         }
-        if needRetry(labels, layout: result.layout) {
+        // 紧凑桌首出会把“明牌”和“出牌”放在闹钟两侧，也可能只有右侧的出牌。
+        // 已在领出位置读到完整文字和实体闹钟时，不必因为没有“不出”额外做三次 OCR。
+        let hasLead = isCompact && labels.contains { label in
+            label.inBand && label.action == .play && (0.515...0.635).contains(label.x)
+                && (0.45...0.63).contains(label.y) && strip.active(label)
+                && strip.clock(x: label.x - 0.11, y: label.y + 0.006, radius: CGFloat(strip.width) * 0.035)
+        }
+        if !hasLead && needRetry(labels, layout: result.layout) {
             // 动画文字、牌面和按钮连成一行时，全图 OCR 容易漏掉绿色出牌键。
             // 仅在出现同组文字或本家倒计时时，单独按统一尺度读取操作带。
             if labels.contains(where: { $0.inBand })
@@ -649,13 +689,15 @@ enum ButtonReader {
                     }
                     addLabels(group)
                 }
-                let local = scaledWords(
-                    image, region: CGRect(x: 0.08, y: 0.36, width: 0.84, height: 0.38), reference: 1600)
-                if hasBlockingPrompt(local, allowOptionalBoost: allowBoost) {
-                    result.blocked = true
-                    return result
+                if needRetry(labels, layout: result.layout) {
+                    let local = scaledWords(
+                        image, region: CGRect(x: 0.08, y: 0.36, width: 0.84, height: 0.38), reference: 1600)
+                    if hasBlockingPrompt(local, allowOptionalBoost: allowBoost) {
+                        result.blocked = true
+                        return result
+                    }
+                    addLabels(local)
                 }
-                addLabels(local)
                 // 单个汉字的检测率不稳定。保留同一行的按钮作为上下文，再按较紧的区域重读。
                 if labels.contains(where: { $0.inBand && ($0.action == .pass || $0.isHint) }),
                     !labels.contains(where: { $0.inBand && $0.action == .play })

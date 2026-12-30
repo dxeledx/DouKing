@@ -2,6 +2,7 @@ import SwiftUI
 
 struct OpeningView: View {
     let ranks: [String]
+    let model: PlayModel
     @State private var mode: String
     @State private var landlord: Seat
     @State private var bottomText: String
@@ -13,7 +14,8 @@ struct OpeningView: View {
     // 叫到 3 分会立即结束。其余前缀按实际叫分顺序列出，0 代表不叫。
     private let histories = [[], [0], [1], [2], [0, 0], [0, 1], [0, 2], [1, 0], [1, 2], [2, 0]]
 
-    init(ranks: [String], bottom: [String], owner: Seat?, preferred: TableChoice?, bids: [Int]) {
+    init(ranks: [String], bottom: [String], owner: Seat?, preferred: TableChoice?, bids: [Int], model: PlayModel = .selected) {
+        self.model = model
         self.ranks = ranks
         let isLandlord = ranks.count == 20
         _mode = State(
@@ -44,7 +46,7 @@ struct OpeningView: View {
             HStack {
                 Text("起手分析").font(.headline)
                 Spacer()
-                Text("HyperDou-Max").font(.caption).foregroundStyle(.secondary)
+                Text(mode == "pure" ? model.name : "HyperDou · 开局").font(.caption).foregroundStyle(.secondary)
             }
             Picker("分析阶段", selection: $mode) {
                 if hasSeventeen {
@@ -133,7 +135,7 @@ struct OpeningView: View {
         }
         let item = MoveRequest(
             mode: mode, seat: mode == "stake" ? (3 - landlord.rawValue) % 3 : prefix.count,
-            hand: ranks, bottom: bottom, bids: prefix, doubles: [], plays: [])
+            hand: ranks, bottom: bottom, bids: prefix, doubles: [], plays: [], model: model)
         let root = Bundle.main.bundleURL.deletingLastPathComponent()
         busy = true
         result = nil

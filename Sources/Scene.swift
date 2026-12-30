@@ -22,6 +22,7 @@ final class HandCache {
         let expires: TimeInterval
     }
     private var stationary: StaticTable?
+    fileprivate var controls: ControlReview?
 
     // 模拟器静止时共享流仍在送新帧。连续两次完整识别一致后，短时间内只有整窗
     // 每个像素、配置代次、手牌先验都相同时才复用识别。原图、时间与投递权限从不缓存。
@@ -141,9 +142,22 @@ struct Scene {
                 hand: [], table: TableRead(), buttons: Buttons(), facts: evidence, dimensions: size,
                 previewOnly: previewOnly, layoutPreference: profile.layout)
         }
-        let local = recognize(
-            board, regions: areas, custom: custom, expected: expected, cache: cache, revision: revision,
-            knownHand: knownHand, previewOnly: previewOnly, profile: profile)
+        // 不在手动框选区域、布局变化或暖机预览中复用文字。复核后若牌面证据不一致，
+        // 同一帧立即完整重读，不能把旧动作行带入新一轮。
+        let canReview = !previewOnly && areas.isEmpty && profile.layout != .classic && cache != nil
+        let quick = canReview ? cache?.controls?.read(board, revision: revision, hand: knownHand) : nil
+        func scan(_ confirmed: Buttons?) -> Scene {
+            recognize(board, regions: areas, custom: custom, expected: expected, cache: cache,
+                      revision: revision, knownHand: knownHand, previewOnly: previewOnly, profile: profile,
+                      confirmed: confirmed)
+        }
+        var local = scan(quick)
+        if quick != nil && cache?.controls?.agrees(local) != true { local = scan(nil) }
+        if canReview && !local.buttons.reviewed {
+            cache?.controls = ControlReview(board, scene: local, revision: revision)
+        } else if !canReview {
+            cache?.controls = nil
+        }
         if space.frame == TableSpace.unit { return local }
         func translate(_ hits: [RankHit]) -> [RankHit] { hits.map { $0.positioned(space.outside($0.box)) } }
         var table = local.table
@@ -160,14 +174,14 @@ struct Scene {
 
     private static func recognize(
         _ frame: CGImage, regions: [String: CGRect], custom: [Glyph], expected: Int?,
-        cache: HandCache?, revision: Int, knownHand: [String], previewOnly: Bool, profile: TableProfile
+        cache: HandCache?, revision: Int, knownHand: [String], previewOnly: Bool, profile: TableProfile, confirmed: Buttons?
     ) -> Scene {
         // Vision 首次准备中文模型时，先用独立的像素和字形通路显示牌面。
         // 此时尚未检查操作按钮和遮挡，预览帧不能确认轮次或参与点击。
         var buttons =
             previewOnly
-            ? Buttons(rules: profile.rules)
-            : ButtonReader.read(frame, profile: profile, band: regions["controls"])
+            ? Buttons(layout: profile.layout == .compact ? .compact : .classic, rules: profile.rules)
+            : confirmed ?? ButtonReader.read(frame, profile: profile, band: regions["controls"])
         var hand =
             cache?.read(
                 frame, region: regions["hand"], custom: custom, expected: expected, managed: buttons.managed,
@@ -308,11 +322,51 @@ struct Scene {
 // OCR 比采集慢时，短暂的桌面牌可能只出现在两次完整识别之间。回查只保留点数，
 // 不回传旧坐标、点击许可或按钮状态。相邻画面有冲突则继续等待。
 extension BurstMove {
+    private static func recoverFinish(
+        in images: [CGImage], before: RoundState, current: Scene, regions: [String: CGRect],
+        custom: [Glyph], profile: TableProfile
+    ) -> BurstMove? {
+        guard before.next != .me, before.landlord != nil, !before.hand.isEmpty,
+            !before.plays.isEmpty, current.facts.unsupportedMode == nil
+        else { return nil }
+        var confirmed: BurstMove?
+        for image in images.reversed()
+        where image.width == Int(current.dimensions.width) && image.height == Int(current.dimensions.height) {
+            let scene = autoreleasepool {
+                Scene.read(image, regions: regions, custom: custom, expected: before.hand.count,
+                           knownHand: before.hand, previewOnly: true, profile: profile)
+            }
+            let e = scene.facts
+            guard scene.space == current.space, e.issue.isEmpty, e.hand == before.hand,
+                e.bottom.isEmpty || e.bottom == before.bottom,
+                e.landlord == nil || e.landlord == before.landlord,
+                e.remaining[.me] == before.hand.count,
+                let seat = [Seat.left, .right].first(where: { e.remaining[$0] == 0 }),
+                let cards = e.played[seat], cards.count == before.remaining[seat],
+                scene.table.played[seat]?.allSatisfy({ $0.score >= 0.72 }) == true
+            else { continue }
+            let other: Seat = seat == .left ? .right : .left
+            guard e.remaining[other] == before.remaining[other],
+                let count = e.remaining[other], count > 0 else { continue }
+            let move = BurstMove(before: before, seat: seat, cards: cards, closesGame: true)
+            guard let finish = move.finishedRound(),
+                current.buttons.score.result == nil || current.buttons.score.result == finish.personalResult
+            else { continue }
+            if let confirmed, confirmed.seat != seat || confirmed.cards != cards { return nil }
+            confirmed = move
+        }
+        return confirmed
+    }
+
     static func find(
         in images: [CGImage], before: RoundState, current: Scene,
         regions: [String: CGRect], custom: [Glyph], profile: TableProfile = TableProfile()
     ) -> BurstMove? {
         let now = current.facts
+        if now.settlement && !current.previewOnly && before.phase == .play {
+            return recoverFinish(in: images, before: before, current: current, regions: regions,
+                                 custom: custom, profile: profile)
+        }
         guard !images.isEmpty, before.phase == .play, !current.previewOnly, !now.settlement,
             !now.dragging, now.issue.isEmpty, !now.bidding, !now.doubling,
             let seat = before.next, seat != .me, let n = now.remaining[seat],

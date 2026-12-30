@@ -153,7 +153,25 @@ struct BurstMove {
     let before: RoundState
     let seat: Seat
     let cards: [String]
+    var closesGame = false
 
+    // 上一手的领出者此时还在倒计时，结算一到，轮转中间至多缺另一名对手的一次过牌。
+    // 不可越过本家操作，也不能凭胜负标题猜末手点数。
+    func finishedRound() -> RoundState? {
+        guard closesGame, before.phase == .play, before.next != .me, seat != .me,
+            !cards.isEmpty, cards.count == before.remaining[seat] else { return nil }
+        var state = before
+        if state.next != seat {
+            guard state.next?.next() == seat, !state.rival.isEmpty else { return nil }
+            state.inferredPasses.insert(state.plays.count)
+            guard (try? state.play([])) != nil else { return nil }
+        }
+        let index = state.plays.count
+        guard (try? state.play(cards)) != nil, state.finisher == seat else { return nil }
+        state.replayedPlays.insert(index)
+        state.ended = true
+        return state
+    }
 }
 
 struct SentMove {
@@ -326,6 +344,13 @@ struct RoundObserver {
     ) throws -> Bool {
         let before = round
         var candidate = self
+        if live, sent == nil, e.settlement, let recovered, recovered.before == before,
+            let finished = recovered.finishedRound(),
+            e.finisher == nil || e.finisher == recovered.seat
+        {
+            replace(finished)
+            return true
+        }
         // 飞出的牌会暂时压住仍在手里的牌角。第一幅非法差集既不能扣牌，也无需请用户校正。
         if live, before.phase == .play, before.next == .me, !e.myControls, e.turn == nil,
             !e.dragging, !e.settlement, !e.hand.isEmpty, e.hand.count < before.hand.count,
@@ -1023,6 +1048,10 @@ struct RoundObserver {
             round.ended = true
             return
         }
+        // 最后一张已确认后，结算动画或奖励图标可能被当成残缺的手牌。旧牌局已封账，
+        // 只有新发牌、叫抢或可验证的中途接回才需要再检查手牌点数。
+        if round.phase == .end, !e.myControls, !e.bidding, e.bids.isEmpty,
+            !e.declarations.contains(where: { $0.choice != .stake }) { return }
         if !e.issue.isEmpty { throw RoundError(e.issue) }
         // 重玩同一副牌时起手点数可能完全相同，结算页也可能被跳过。完整的本家叫牌行、
         // 17 张起手和未亮底共同证明换局，孤立的“不叫”气泡不能清掉正在跟踪的牌史。
@@ -1158,8 +1187,8 @@ struct RoundObserver {
     }
 
     func block(_ e: Evidence) -> String? {
-        if !e.issue.isEmpty { return e.issue }
         if round.phase == .end { return "本局结束，等待新一轮叫分" }
+        if !e.issue.isEmpty { return e.issue }
         if e.dragging { return "检测到手动拖选，松开后继续" }
         if e.managed { return "客户端托管中，仍在记牌" }
         if round.phase == .waiting { return "等待清晰的手牌、余量和本家操作按钮" }

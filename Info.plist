@@ -15,13 +15,13 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.9.1</string>
+	<string>0.10.0</string>
 	<key>CFBundleVersion</key>
-	<string>19</string>
+	<string>20</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.4</string>
 	<key>NSAccessibilityUsageDescription</key>
-	<string>仅在你开启自动操作后，向选中的游戏或投屏窗口发送叫分、加倍、出牌和取消托管等点击。</string>
+	<string>仅在你开启自动操作或续盘后，向选中窗口发送相应的叫分、加倍、出牌、取消托管或续盘点击。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>

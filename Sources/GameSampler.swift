@@ -14,6 +14,7 @@ final class GameSampler {
         var id: Int?
     }
 
+    var model: PlayModel
     private let store: SampleStore
     private let sessionID: String
     private var gameID = ""
@@ -27,13 +28,18 @@ final class GameSampler {
     private var lastClick: (seq: Int, move: SentMove, token: Int?)?
     private var state = RoundState()
     private var sawSettlement = false
+    private var savedScore = false
+    private var savedNext = false
+    private var endCaptures = 0
+    private var firstResultAt: TimeInterval?
     private var currentStable = false
     private var lastErrorTime = -Double.infinity
     var active: Bool { !gameID.isEmpty }
     private var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var wall: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
-    init(store: SampleStore, sessionID: String = UUID().uuidString) {
+    init(store: SampleStore, sessionID: String = UUID().uuidString, model: PlayModel = .selected) {
+        self.model = model
         self.store = store
         self.sessionID = sessionID
     }
@@ -52,7 +58,7 @@ final class GameSampler {
         var event = row("start")
         event.version =
             Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-        event.model = "HyperDou-Max v1.0 ADP"
+        event.model = model.rawValue
         event.state = SampleRound(initial)
         store.push(event)
     }
@@ -76,6 +82,10 @@ final class GameSampler {
         currentStable = false
         lastConflict = ""
         sawSettlement = false
+        savedScore = false
+        savedNext = false
+        endCaptures = 0
+        firstResultAt = nil
         lastSavedTime = -Double.infinity
         lastErrorTime = -Double.infinity
     }
@@ -123,13 +133,7 @@ final class GameSampler {
         let e = scene.facts
         let now = uptime
         // 第一帧可能还处于结算动画，等到新一局的首帧稳定后才切换目录。
-        let newDeal =
-            (before.phase == .end && after.phase != .end)
-            // 重玩同一副牌时，叫牌阶段重新出现也应单独保存，即使起手 17 张完全相同。
-            || (before.phase == .play && after.phase == .bid && e.bidding && e.rowEnabled)
-            || ((before.first != nil || before.segmentCounts != nil) && before.initial != after.initial
-                && after.first != nil
-                && !before.missingBottom && !after.missingBottom)
+        let newDeal = after.startsNewGame(after: before, in: e)
         // 记牌器已经按手牌、牌型与余量核对过换局，不再等待两幅整桌像素一致。
         if newDeal { finish("new_deal") }
         let visible = looksLikeTable(e, scene.localHand)
@@ -143,12 +147,28 @@ final class GameSampler {
             image: image, scene: scene, regions: regions, stable: stable, automatic: automatic,
             captured: capture, recognized: now, id: nil)
         guard active else { return }
-        if before.phase == .end && !newDeal && (!e.settlement || sawSettlement) { return }
+        let hasNext = scene.buttons.words.contains { RematchReader.names.contains(TableProfile.compact($0.text)) }
+        let gotScore = scene.buttons.score.change != nil
+        // 先出现胜负动画，随后才有本人分数和继续按钮。保留这三个阶段的第一帧，
+        // 并对未出分数的结算页限次补采，不能在停留数分钟时录满磁盘。
+        let followup = e.settlement && sawSettlement && firstResultAt != nil
+            && endCaptures < 4 && now - lastSavedTime >= 1.0 && now - (firstResultAt ?? now) < 7
+            && (!savedScore || !savedNext)
+        if before.phase == .end && !newDeal {
+            guard e.settlement, !sawSettlement || (hasNext && !savedNext) || (gotScore && !savedScore) || followup
+            else { return }
+        }
         var reasons = [String]()
         if frameCount == 0 { reasons.append("start") }
         if e.settlement && !sawSettlement {
             reasons.append("settlement")
             sawSettlement = true
+            firstResultAt = now
+        }
+        if e.settlement {
+            if hasNext && !savedNext { reasons.append("next_button"); savedNext = true }
+            if gotScore && !savedScore { reasons.append("settlement_score"); savedScore = true }
+            if followup { reasons.append("settlement_followup"); endCaptures += 1 }
         }
         if changed { reasons.append("transition") }
         if stable && (!currentStable || lastSaved.map({ !scene.matches($0) }) == true) {
@@ -246,9 +266,24 @@ final class GameSampler {
         store.push(event)
     }
 
+    // 续盘点击不使用出牌动作编号，避免错记成上一手的重试或下一局的出牌。
+    func nextGame(_ hit: RematchHit) {
+        guard let id = save(["rematch"]) else { return }
+        var event = row("rematch_click", frame: id)
+        event.point = [hit.point.x, hit.point.y]
+        event.index = hit.index
+        event.action = hit.name
+        store.push(event)
+    }
+
     func event(_ name: String, reason: String? = nil) {
         guard active else { return }
-        var event = row(name, frame: latest?.id)
+        // “余量先变、牌列后到”经常只有一帧。保留触发等待的原图，便于核实是否真的漏牌。
+        let diagnostic = name == "hold" && state.phase == .play && latest?.id == nil
+            && uptime - lastErrorTime > 0.5
+            && ["余量减少", "牌点数未确认", "正在回查", "牌面与不出", "核对上一手"].contains { reason?.contains($0) == true }
+        if diagnostic { lastErrorTime = uptime }
+        var event = row(name, frame: diagnostic ? save(["recognition_hold"]) : latest?.id)
         event.reason = reason
         if name == "timeout" || name == "retry_submit" {
             event.linkedClick = lastClick?.seq

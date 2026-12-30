@@ -67,6 +67,7 @@ struct DeskView: View {
                                             Felt.pine
                                         ).lineLimit(1)
                                     }
+                                    scoreLine
                                 }.frame(height: 16)
                             }
                         }
@@ -81,6 +82,10 @@ struct DeskView: View {
             desk.updateAccess()
         }
         .onChange(of: desk.showingPermission) { _, visible in if !visible { desk.updateAccess() } }
+        .sheet(isPresented: $desk.showingRematch) { RematchPanel(desk: desk) }
+        .sheet(isPresented: $desk.showingHistory) {
+            HistoryPanel(history: desk.history, session: desk.sessionID)
+        }
         .sheet(isPresented: $desk.editingRound) {
             RoundEditor(
                 original: desk.round, visibleHand: desk.cards.map(\.rank), visibleBottom: desk.detectedBottom,
@@ -115,7 +120,7 @@ struct DeskView: View {
 
     private var header: some View {
         GeometryReader { geo in
-            headerRow(compact: geo.size.width < 1080 && (desk.image != nil || desk.live))
+            headerRow(compact: geo.size.width < 1040 || (geo.size.width < 1130 && (desk.image != nil || desk.live)))
         }.frame(height: 43)
     }
 
@@ -163,6 +168,15 @@ struct DeskView: View {
             }
             .buttonStyle(DeskButton()).fixedSize()
             .help("检查当前应用的自动操作权限")
+            if !desk.live && desk.image == nil {
+                Button(action: desk.openRematchEditor) {
+                    Label("续盘设置", systemImage: "repeat")
+                }.buttonStyle(DeskButton()).fixedSize()
+            }
+            Button { desk.showingHistory = true } label: {
+                if compact { Image(systemName: "chart.bar.fill") }
+                else { Label("战绩", systemImage: "chart.bar.fill") }
+            }.buttonStyle(DeskButton()).fixedSize().help("按模型、身份或续盘查看胜率").accessibilityLabel("对局战绩")
             SampleControls(desk: desk).fixedSize()
             if desk.image != nil || desk.live {
                 Button(action: desk.load) {
@@ -184,6 +198,21 @@ struct DeskView: View {
             }
         }
         .frame(height: 43)
+    }
+
+    private var scoreLine: some View {
+        let s = desk.score
+        return HStack(spacing: 9) {
+            if let delta = s.change {
+                Label((delta > 0 ? "+" : "") + String(delta) + " 豆", systemImage: "circle.hexagongrid.fill")
+                    .foregroundStyle(delta > 0 ? Felt.pine : Felt.vermilion)
+            } else if let balance = s.balance {
+                Label(balance + " 豆", systemImage: "circle.hexagongrid.fill")
+            }
+            if let base = s.base { Text("底分 \(base)") }
+            if let times = s.multiplier { Text("×\(times)") }
+        }.font(.caption.weight(.semibold)).foregroundStyle(Felt.slate)
+        .monospacedDigit().fixedSize().help("局中显示底栏余额与倍数，结算后显示本局已核实的欢乐豆变化。")
     }
 
     private var controls: some View {
@@ -270,7 +299,7 @@ struct DeskView: View {
                     .popover(item: $openingHand) { snapshot in
                         OpeningView(
                             ranks: snapshot.ranks, bottom: snapshot.bottom,
-                            owner: snapshot.owner, preferred: snapshot.preferred, bids: snapshot.bids)
+                            owner: snapshot.owner, preferred: snapshot.preferred, bids: snapshot.bids, model: desk.model)
                     }
                 }
             }

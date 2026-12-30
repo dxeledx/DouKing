@@ -36,6 +36,42 @@ final class Desk: ObservableObject {
     @Published var advice = ""
     @Published var detail = "从叫分或叫抢前连接，自动识别并记牌"
     @Published var automatic = false
+    @Published private(set) var model = PlayModel.selected
+    var canChangeModel: Bool { !touched && pendingMove == nil && heldTurn == nil }
+    // 自动操作往往很快。确认本人确实打出了建议动作后，等对手期间可以查看
+    // 上手读数；进入下一次决策、换局、修正或丢失牌史时不把旧估值当作当前估值。
+    private var confirmedEstimate: (label: String, turn: Int)?
+    var priorEstimate: String? {
+        guard let item = confirmedEstimate, live, !paused, round.phase == .play, round.next != .me,
+            (1...2).contains(round.plays.count - item.turn), unmatchedCounts.isEmpty,
+            round.snapshot == nil, round.unknownCount == 0, lastScene?.facts.myControls != true,
+            lastScene?.facts.managed == false, lastScene?.facts.issue.isEmpty == true
+        else { return nil }
+        return item.label
+    }
+    var estimate: String? {
+        guard !paused, round.phase == .play, round.next == .me, let action, action.state == round,
+            !clockMove, pendingMove == nil, key == round.request, unmatchedCounts.isEmpty,
+            lastScene?.facts.issue.isEmpty == true, lastScene?.facts.myControls == true,
+            lastScene?.facts.hand == round.hand
+        else { return nil }
+        return action.reply.estimateLabel
+    }
+    func changeModel(_ next: PlayModel) {
+        guard model != next, canChangeModel else { return }
+        // 协议编号与场景分别核对，旧模型的迟到回包不能覆盖新选择。
+        invalidateAdvice()
+        confirmedEstimate = nil
+        model = next
+        UserDefaults.standard.set(next.rawValue, forKey: "playModel")
+        sampler?.model = next
+        sampler?.event("model", reason: next.rawValue)
+        previous = nil
+        receipt = ""
+        detail = "已切换到 " + next.name
+        MaxEngine.shared.warmup(next)
+        if !paused { request(); refresh() }
+    }
     @Published private(set) var route =
         InputRoute(rawValue: UserDefaults.standard.string(forKey: "clickRoute") ?? "") ?? .background
     @Published private(set) var clickAllowed = WindowInput.hasAccess
@@ -171,7 +207,7 @@ final class Desk: ObservableObject {
                 self.recording = false
             }
         }
-        sampler = GameSampler(store: store, sessionID: connectionID)
+        sampler = GameSampler(store: store, sessionID: connectionID, model: model)
     }
 
     private func endSampling(_ reason: String) {
@@ -229,14 +265,35 @@ final class Desk: ObservableObject {
         if recording != sampler.active { recording = sampler.active }
     }
 
+    let history: GameHistory
+    @Published private(set) var rematch = RematchSession()
+    @Published private(set) var plan = RematchPlan()
+    @Published private(set) var savedPlans = [RematchPlan]()
+    @Published var showingHistory = false
+    @Published var showingRematch = false
+    private static let planKey = "rematchPlans.v1"
+    private static let selectedKey = "rematchSelection.v1"
     private let input = WindowInput()
-    // 只保存 OCR 忙碌期间被新帧替换的短片段，最多 4 张。不能把这些旧帧用作点击坐标。
+    var sessionID: String { connectionID }
+    var score: TableScore {
+        if live, let game = history.current { return game.score }
+        return lastScene?.buttons.score ?? TableScore()
+    }
+    var canRematch: Bool {
+        live && !paused && !warming && unsupportedMode == nil && !singleWild && !editingRound
+            && !showingPermission && !showingRematch && plan.valid
+    }
+    var acceptingInput: Bool { automatic || rematch.enabled }
+
+    // 只保存 OCR 忙碌期间被新帧替换的短片段，最多 8 张。不能把这些旧帧用作点击坐标。
     private var skipped = [(image: CGImage, stamp: TimeInterval, revision: Int)]()
     private var observer = RoundObserver()
     private var previous: Scene?
     private var previousCapture: TimeInterval = 0
     private var lastScene: Scene?
     private var lastTime: TimeInterval = 0
+    // 采集和识别各自计时。机器忙时 OCR 可能超过四秒，正在送图的窗口不应被当作失联。
+    private var lastArrival: TimeInterval = 0
     private var pendingMove: SentMove?
     private var submittedScene: Scene?
     private var pendingTime: TimeInterval = 0
@@ -248,6 +305,10 @@ final class Desk: ObservableObject {
     private var key: MoveRequest?
     private var action: ConfirmedAction?
     private var modelSerial = 0
+    private var backupStarted = false
+    private var primaryFailed = false
+    private var backupFailed = false
+    private(set) var usedBackup = false
     private var stableFailures = 0
     private var stopReason = ""
     private var stoppedAt: TimeInterval = 0
@@ -315,6 +376,9 @@ final class Desk: ObservableObject {
         if let unsupportedMode { return unsupportedMode + " · 仅采样" }
         if round.phase == .end {
             if round.bids == [0, 0, 0] { return "本局流局" }
+            if live, let record = history.current, record.result.decided {
+                return (record.result == .win ? "本局胜利" : "本局失利") + (record.landlord == nil ? "" : " · " + record.role)
+            }
             if let side = round.finisher {
                 return side == .me ? "我已出完" : side.label + "已出完"
             }
@@ -329,7 +393,10 @@ final class Desk: ObservableObject {
         }
         if !advice.isEmpty { return advice }
         if !rulesFailure.isEmpty { return "正在重新决策" }
-        if key != nil { return "Max 计算中" }
+        if key != nil {
+            if backupStarted && !backupFailed { return "正在核对备用建议" }
+            return (round.phase == .play ? model.short : "HyperDou") + " 计算中"
+        }
         if round.phase == .waiting && cards.count == 17 { return "起手牌已识别" }
         if round.mode == "auction" && round.offer == nil { return "等待定地主" }
         if round.phase == .reveal { return "正在读底牌" }
@@ -339,6 +406,10 @@ final class Desk: ObservableObject {
 
     private func invalidateAdvice() {
         modelSerial += 1
+        backupStarted = false
+        backupFailed = false
+        primaryFailed = false
+        usedBackup = false
         key = nil
         action = nil
         submittedScene = nil
@@ -351,13 +422,20 @@ final class Desk: ObservableObject {
         lastHold = ""
     }
 
-    private func disarm(_ reason: String = "") {
+    // 两项功能共用一份窗口身份和全局急停注册。手动关闭一项不解除另一项。
+    private func disarm(_ reason: String = "", keepRematch: Bool = false) {
         turnClock = TurnClock()
         selectionProof = nil
         submittedScene = nil
         if automatic { sampler?.event("stop", reason: reason.isEmpty ? "manual" : reason) }
-        input.stop()
+        if automatic && backupStarted && action == nil { invalidateAdvice() }
+        if !keepRematch && rematch.enabled {
+            rematch.stop(reason)
+            sampler?.event("rematch_stop", reason: reason)
+        }
+        if !rematch.enabled { input.stop() }
         automatic = false
+        if rematch.enabled { input.monitorRoute(plan.delivery ?? route) }
         if !reason.isEmpty { receipt = "" }
         stopReason = reason
         stoppedAt = now
@@ -374,11 +452,11 @@ final class Desk: ObservableObject {
                 self.sampler?.event("timeout", reason: "未获画面确认")
                 self.lockAttempt("未收到本手回执，保留接管并等待下一手")
             }
-            if self.automatic && self.input.ready && self.now - self.lastTime > 4 && !self.warming {
+            if self.acceptingInput && self.input.ready && self.now - max(self.lastTime, self.lastArrival) > 4 && !self.warming {
                 self.disarm("共享画面中断，已停止自动操作")
             }
-            if self.now - self.lastTime > 0.48
-                && (self.automatic || self.previous != nil || self.pendingMove != nil)
+            if self.now - self.lastTime > 0.48 && self.now - self.lastArrival > 0.18
+                && (self.acceptingInput || self.previous != nil || self.pendingMove != nil)
             {
                 self.refresh()
             }
@@ -397,12 +475,14 @@ final class Desk: ObservableObject {
         let allowed = WindowInput.hasAccess
         if allowed != clickAllowed { clickAllowed = allowed }
         if allowed { permissionReady() }
-        if !allowed && automatic { disarm(Self.waitingAccess) }
+        if !allowed && acceptingInput { disarm(Self.waitingAccess) }
     }
 
     func chooseRoute(_ value: InputRoute) {
         guard route != value else { return }
-        if automatic { disarm("点击方式已切换，请重新开启自动操作") }
+        if acceptingInput {
+            disarm("点击方式已切换，请重新开启需要的操作", keepRematch: plan.delivery != nil)
+        }
         route = value
         UserDefaults.standard.set(value.rawValue, forKey: "clickRoute")
         previous = nil
@@ -417,7 +497,7 @@ final class Desk: ObservableObject {
 
     func setAutomatic(_ value: Bool) {
         if !value {
-            disarm("已关闭自动操作")
+            disarm("已关闭自动操作", keepRematch: true)
             return
         }
         guard live, !paused, !editingRound, !showingPermission else { return }
@@ -439,11 +519,14 @@ final class Desk: ObservableObject {
             showingPermission = true
             return
         }
-        if let problem = input.arm(feed: feed, route: route) {
+        if !input.armed, let problem = input.arm(feed: feed, route: route) {
             disarm(problem)
             return
         }
-        if !rulesFailure.isEmpty { invalidateAdvice() }
+        input.monitorRoute(route)
+        guard input.armed else { return }
+        if !rulesFailure.isEmpty || (key != nil && action == nil) { invalidateAdvice() }
+        MaxEngine.standby.warmup(.zeroWP)
         previous = nil
         stopReason = ""
         stableFailures = 0
@@ -456,6 +539,8 @@ final class Desk: ObservableObject {
     }
 
     func resetRound() {
+        history.interrupt()
+        confirmedEstimate = nil
         unsupportedMode = nil
         wildRank = ""
         turnClock = TurnClock()
@@ -484,6 +569,7 @@ final class Desk: ObservableObject {
     func replaceRound(_ confirmed: RoundState) { applyRecord(confirmed, undo: false) }
 
     private func applyRecord(_ confirmed: RoundState, undo: Bool) {
+        confirmedEstimate = nil
         sampler?.edit(confirmed, undo: undo)
         disarm()
         pendingMove = nil
@@ -551,7 +637,7 @@ final class Desk: ObservableObject {
                 let actor = (partner ? "队友" : "") + seat.label
                 let target = Pack.display(round.plays[i])
                 return actor + "出 " + target
-                    + (lastScene?.facts.forcedPass == true ? " · 牌桌显示要不起" : " · Max 选择不出")
+                    + (lastScene?.facts.forcedPass == true ? " · 牌桌显示要不起" : " · " + (usedBackup ? "DouZero WP" : model.short) + " 选择不出")
             }
             return nil
         }
@@ -571,41 +657,98 @@ final class Desk: ObservableObject {
         requestedAt = now
         let budget = round.phase == .play ? secondsLeft : nil
         let token = modelSerial
-        sampler?.request(request, token: token)
+        var selectedRequest = request
+        selectedRequest.model = model
+        let query = selectedRequest
+        if live {
+            confirmedEstimate = nil
+            history.requested(capture: previousCapture)
+            if automatic && round.phase == .play {
+                // 完整 ADP 搜索可利用较长思考时间；快照会对多份候选牌史逐一求解，
+                // 因此更早启动低延迟核验，给选牌、取消误选和提交回读预留时间。
+                let gap = request.snapshot != nil || request.alternatives != nil || request.mode == "partial"
+                let limit = gap ? 0.85 : model == .maxADP ? 2.7 : 1.35
+                let wait = min(limit, max(0.05, Double(budget ?? 12) - 5.0))
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                    self?.startStandby(request, token: token)
+                }
+            }
+        }
+        sampler?.request(query, token: token)
         if let resume = request.snapshot {
             show(resume.landlord == nil ? "已对齐三家余量，正在比较可能的地主座位" : "已对齐三家余量，正在按当前牌面决策")
         } else if request.alternatives != nil {
             show("已续接本轮，正在核对不同牌史下的可出牌")
         } else {
-            show("Max 正在重放公开记录并搜索…")
+            show(round.phase == .play ? model.short + " 正在核对牌史并计算" : "HyperDou 正在分析开局")
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let reply = MaxEngine.shared.run(request, secondsLeft: budget)
+            let reply = MaxEngine.shared.run(query, secondsLeft: budget)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                let stale = token != self.modelSerial || self.round.request != request
-                self.sampler?.reply(reply, token: token, stale: stale)
-                if stale { return }
-                guard reply.ok, reply.command != nil else {
-                    self.rulesFailure = reply.text
-                    // 单次推理超时不能把这个请求永久缓存为失败，后续新帧按退避间隔重试。
-                    self.retryAfter = self.now + 1.2
-                    self.show(reply.text + " · 将按新画面重试")
-                    self.refresh()
-                    return
-                }
-                self.advice = reply.text
-                self.actionTime = self.now
-                self.action = ConfirmedAction(self.round, reply)
-                if let detail = self.restoredDetail(request) {
-                    self.show(detail)
-                } else {
-                    self.show(self.automatic ? "按最新画面执行" : "仅建议 · 已核对本家手牌与公开记录")
-                }
-                // 回包只缓存动作，不得在计算前的画面上直接点击。
-                self.refresh()
+                self?.receive(reply, for: request, token: token, backup: false)
             }
         }
+    }
+
+    private func startStandby(_ request: MoveRequest, token: Int) {
+        guard live, automatic, !paused, !backupStarted, token == modelSerial, key == request,
+            round.request == request, round.phase == .play, !touched, action == nil, pendingMove == nil,
+            heldTurn == nil, !clockMove, !turnClock.alreadyPassed
+        else { return }
+        backupStarted = true
+        var reserve = request
+        reserve.model = .zeroWP
+        let query = reserve
+        sampler?.event("standby_start", reason: model.rawValue)
+        show("主模型尚未给出可用动作，同时核对 DouZero WP")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let reply = MaxEngine.standby.run(query)
+            DispatchQueue.main.async { [weak self] in
+                self?.receive(reply, for: request, token: token, backup: true)
+            }
+        }
+    }
+
+    private func receive(_ reply: MoveReply, for request: MoveRequest, token: Int, backup: Bool) {
+        // 所有回包只在主线程结算。先到的合法建议占用本手，换局、切模型、已提交、
+        // 急停以及倒计时保护都会让旧回包失效，不允许迟到的模型重置选牌器。
+        guard token == modelSerial, key == request, round.request == request,
+            action == nil, !touched, pendingMove == nil, !clockMove, heldTurn == nil,
+            !backup || (live && automatic && !paused)
+        else { return }
+        let validPlay = round.phase != .play ||
+            (reply.kind == "play" && reply.cards.map(round.safePlay) == true)
+        guard reply.ok, reply.command != nil, validPlay else {
+            if backup { backupFailed = true } else { primaryFailed = true }
+            if automatic && live && round.phase == .play {
+                if !backupStarted { startStandby(request, token: token) }
+                if backupStarted && !(primaryFailed && backupFailed) { return }
+            }
+            sampler?.reply(reply, token: token, stale: false)
+            rulesFailure = reply.ok ? "模型动作未通过牌局校验" : reply.text
+            retryAfter = now + 1.2
+            show(rulesFailure + " · 将按新画面重试")
+            refresh()
+            return
+        }
+        sampler?.reply(reply, token: token, stale: false)
+        usedBackup = backup
+        if live && reply.kind == "play" { history.used(backup ? .zeroWP : model) }
+        if backup {
+            sampler?.event("standby_used", reason: PlayModel.zeroWP.rawValue)
+            receipt = "本手使用 DouZero WP 备用建议"
+        }
+        advice = reply.text
+        actionTime = now
+        action = ConfirmedAction(round, reply)
+        if let detail = restoredDetail(request) {
+            show(detail)
+        } else {
+            show(backup ? "DouZero WP 已核对本手，等待新画面" :
+                (automatic ? "按最新画面执行" : "仅建议 · 已核对本家手牌与公开记录"))
+        }
+        // 回包只保存动作。所有路径仍要在回包后重新采集、核对手牌、窗口和提交按钮。
+        refresh()
     }
 
     // 客户端超时后会自行进入托管。只有用户已经显式开启自动操作、连续两帧都出现
@@ -708,7 +851,7 @@ final class Desk: ObservableObject {
         return true
     }
 
-    // 只有 Max 一直没有结果，或选牌长时间没有进展时才启用。每次轮到自己至多
+    // 只有模型一直没有结果，或选牌长时间没有进展时才启用。每次轮到自己至多
     // 切换一次，后续仍由同一套选牌、确认和窗口投递流程执行。
     private func protectTurn(_ scene: Scene, prior: Scene?, frame: CGImage, capture: TimeInterval) -> Bool {
         // 新一轮刚发出请求时，先给搜索一个完整的响应窗口。即将归零或已经久等时仍立即兜底。
@@ -851,14 +994,43 @@ final class Desk: ObservableObject {
                 where: value.contains) ? value : nil
         }
         sample(scene, frame, capture, stable: stable, conflict: mismatch)
+        if live {
+            let next = observer.round
+            let entering = next.startsNewGame(after: round, in: e)
+            let continued = entering && rematch.newDeal(plan: plan, at: capture)
+            if entering {
+                confirmedEstimate = nil
+                if continued { sampler?.event("rematch_confirmed", reason: String(rematch.started)) }
+                if !acceptingInput { input.stop() }
+                receipt = continued ? "已进入续盘第 \(rematch.started) 局" : ""
+                heldTurn = nil
+                submittedScene = nil
+                selectionProof = nil
+                skipped.removeAll()
+                cancelInFlight = false
+                turnClock = TurnClock()
+            }
+            history.observe(before: round, after: next, scene: scene, capture: capture,
+                            session: connectionID, automatic: automatic, continued: continued)
+        }
         if round != observer.round {
+            if round.next == .me, round.phase == .play {
+                confirmedEstimate = nil
+                if let sent = pendingMove, sent.confirmed(by: observer.round),
+                    let label = action?.reply.estimateLabel, action?.state == round,
+                    !clockMove, observer.round.unknownCount == 0,
+                    observer.round.inferredPasses.isDisjoint(with: [round.plays.count])
+                {
+                    confirmedEstimate = (label, round.plays.count)
+                }
+            }
             if let sent = pendingMove, sent.before == round {
                 if !sent.confirmed(by: observer.round) {
                     receipt = "已同步实际牌面"
                 } else if sent.command == .pass {
                     receipt =
                         submittedScene?.facts.forcedPass == true
-                        ? "已过牌 · 要不起" : (clockMove ? "已过牌 · 倒计时保护" : "已过牌 · Max 选择")
+                        ? "已过牌 · 要不起" : (clockMove ? "已过牌 · 倒计时保护" : "已过牌 · " + (usedBackup ? "DouZero WP" : model.short) + " 选择")
                 } else if sent.command == .play {
                     receipt = "已确认出牌 · " + Pack.display(sent.cards)
                 } else {
@@ -900,7 +1072,14 @@ final class Desk: ObservableObject {
             // 结算动画下仍可能显示“取消托管”，该按钮已经不属于可操作的回合。
             cancelInFlight = false
             heldTurn = nil
-            show("本局结束，等待新一轮叫分")
+            let result = history.current?.result ?? round.personalResult
+            let outcome = result.decided ? "本局" + result.title + " · " : ""
+            if rematch.enabled {
+                followRematch(in: scene, frame: frame, capture: capture)
+                show(outcome + rematch.message)
+            } else {
+                show(outcome + "等待新一轮叫分")
+            }
             return
         } else if let recovered {
             note = "已回查 " + recovered.seat.label + " " + Pack.display(recovered.cards)
@@ -967,7 +1146,7 @@ final class Desk: ObservableObject {
         }
         let requested = key == request
         decide(request)
-        // 正常等待 Max。在倒计时已经紧迫而仍无结果时，先作废旧回包，再走与
+        // 正常等待模型。在倒计时已经紧迫而仍无结果时，先作废旧回包，再走与
         // 模型动作相同的选牌、合法性及窗口检查。绝不让迟到的回包改掉已选牌。
         if requested, action == nil, protectTurn(scene, prior: prior, frame: frame, capture: capture) { return }
         guard let command = action?.reply.command else {
@@ -1026,6 +1205,7 @@ final class Desk: ObservableObject {
         func send(_ point: CGPoint, move: SentMove? = nil) -> Bool {
             switch input.click(point, frame: frame) {
             case .posted:
+                if let move { history.sent(move, at: now) }
                 sampler?.click(point, move: move, token: modelSerial, failure: nil)
                 return true
             case .wait(let why):
@@ -1076,6 +1256,13 @@ final class Desk: ObservableObject {
 
     init(sampleRoot: URL = SampleStore.defaultRoot) {
         self.sampleRoot = sampleRoot
+        history = GameHistory(samples: sampleRoot)
+        if let data = UserDefaults.standard.data(forKey: Self.planKey),
+            let list = try? JSONDecoder().decode([RematchPlan].self, from: data) {
+            savedPlans = Array(list.filter(\.valid).prefix(16))
+            if let id = UserDefaults.standard.string(forKey: Self.selectedKey),
+               let chosen = savedPlans.first(where: { $0.id.uuidString == id }) { plan = chosen }
+        }
         if let data = UserDefaults.standard.data(forKey: presetKey),
             let all = try? JSONDecoder().decode([TablePreset].self, from: data)
         {
@@ -1109,6 +1296,7 @@ final class Desk: ObservableObject {
             self.reset()
             self.pendingMove = nil
             if !sameWindow {
+                self.rematch = RematchSession()
                 self.connectionID = UUID().uuidString
                 self.resetRound()
                 self.regions.removeAll()
@@ -1135,17 +1323,19 @@ final class Desk: ObservableObject {
             self.skipped.removeAll()
             self.mostRecent = nil
             self.pending = false
+            self.rematch.discardEvidence()
             self.sampler?.event("frame_gap")
             self.show("共享画面短暂中断，等待原窗口的新帧")
         }
         feed.onFrame = { [weak self] frame in
             guard let self else { return }
+            self.lastArrival = self.now
             if self.image == nil { self.image = frame }
             if self.pending, !self.paused, self.round.phase == .play,
                 let old = self.mostRecent, old !== frame, let stamp = self.feed.captureTime(of: old)
             {
                 self.skipped.append((old, stamp, self.epoch))
-                if self.skipped.count > 4 { self.skipped.removeFirst() }
+                if self.skipped.count > 8 { self.skipped.removeFirst() }
             }
             self.mostRecent = frame
             if !self.paused { self.request() }
@@ -1155,6 +1345,7 @@ final class Desk: ObservableObject {
     private func reset() {
         // 断开或换窗后立即释放前一张牌桌的像素，不把旧识别状态带到新来源。
         scanCache = HandCache()
+        confirmedEstimate = nil
         skipped.removeAll()
         receipt = ""
         epoch += 1
@@ -1180,6 +1371,9 @@ final class Desk: ObservableObject {
     }
 
     func stop() {
+        disarm()
+        history.interrupt()
+        MaxEngine.standby.shutdown()
         feed.stop()
         status = "未连接"
     }
@@ -1353,5 +1547,101 @@ final class Desk: ObservableObject {
         if !manual && ids != ids.sorted() && ids != ids.sorted(by: >) { return "牌序异常，请核对或框选" }
         if hits.contains(where: { $0.score < 0.75 && !$0.verifiedJoker }) { return "有难辨认的点数，点击牌面可校正" }
         return "点击牌面可校正"
+    }
+}
+
+extension Desk {
+    var rematchSnapshot: (CGImage, Scene)? {
+        guard let image, let lastScene, !lastScene.previewOnly,
+            lastScene.dimensions == CGSize(width: image.width, height: image.height)
+        else { return nil }
+        return (image, lastScene)
+    }
+
+    func openRematchEditor() {
+        if rematch.enabled { setRematch(false) }
+        showingRematch = true
+    }
+
+    func saveRematch(_ config: RematchPlan) {
+        guard config.valid else { return }
+        if rematch.enabled { setRematch(false) }
+        plan = config
+        savedPlans.removeAll { $0.id == config.id || $0.name == config.name }
+        savedPlans.insert(config, at: 0)
+        savedPlans = Array(savedPlans.prefix(16))
+        persistRematchPlans()
+    }
+
+    func removeRematch(_ id: UUID) {
+        if rematch.enabled { setRematch(false) }
+        savedPlans.removeAll { $0.id == id }
+        if plan.id == id { plan = RematchPlan() }
+        persistRematchPlans()
+    }
+
+    private func persistRematchPlans() {
+        if let data = try? JSONEncoder().encode(savedPlans) {
+            UserDefaults.standard.set(data, forKey: Self.planKey)
+            UserDefaults.standard.set(plan.id.uuidString, forKey: Self.selectedKey)
+        }
+    }
+
+    func setRematch(_ enable: Bool) {
+        if !enable {
+            rematch.stop("已关闭自动续盘")
+            if !automatic { input.stop() }
+            sampler?.event("rematch_stop", reason: "manual")
+            return
+        }
+        guard canRematch, !rematch.enabled else { return }
+        updateAccess()
+        guard WindowInput.hasAccess else {
+            showingPermission = true
+            return
+        }
+        if !input.armed, let problem = input.arm(feed: feed, route: plan.delivery ?? route) {
+            detail = problem
+            return
+        }
+        lastTime = now
+        rematch.arm(at: now)
+        sampler?.event("rematch_arm", reason: "\(plan.limit)")
+        refresh()
+    }
+
+    // 只处理当前选中窗口的结算。预览、导入图片、已断开连接和没有结算证据的头像均不能续盘。
+    private func followRematch(in scene: Scene, frame: CGImage, capture: TimeInterval) {
+        guard canRematch, round.phase == .end, rematch.enabled,
+            pendingMove == nil, !touched, !scene.facts.myControls, input.ready,
+            history.current?.ended != nil || scene.buttons.score.hasColumns,
+            input.canUse(frame), let stamp = feed.captureTime(of: frame), stamp == capture,
+            now - stamp < 1.1
+        else {
+            rematch.discardEvidence()
+            return
+        }
+        let hits = RematchReader.hits(plan: plan, frame: frame, scene: scene)
+        guard let hit = rematch.candidate(hits, plan: plan, captured: capture, now: now) else {
+            if !hits.isEmpty && !rematch.pending { refresh() }
+            return
+        }
+        // 匹配和实际点击始终使用同一张新图，点击器还会复查窗口 PID、位置与释放时间。
+        guard now - stamp < 1.1, input.canUse(frame) else {
+            rematch.discardEvidence()
+            return
+        }
+        switch input.click(hit.point, frame: frame, delivery: plan.delivery) {
+        case .posted:
+            rematch.posted(hit, at: now)
+            sampler?.nextGame(hit)
+            receipt = rematch.message
+            refresh()
+        case .wait(let message):
+            rematch.discardEvidence()
+            receipt = message
+            refresh()
+        case .stop(let message): disarm(message)
+        }
     }
 }

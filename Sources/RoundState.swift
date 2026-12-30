@@ -49,6 +49,7 @@ struct MoveRequest: Codable, Equatable {
     var targets: [[String]]?
     var snapshot: ResumeSnapshot?
     var declarations: [Declaration]?
+    var model: PlayModel?
 }
 
 struct MoveReply: Codable {
@@ -61,6 +62,14 @@ struct MoveReply: Codable {
     var consensus: Bool?
     var votes: Int?
     var scenarios: Int?
+    var model: String?
+    var winEstimate: Double?
+    var estimateLabel: String? {
+        guard let p = winEstimate, p.isFinite, (0...1).contains(p) else { return nil }
+        if p < 0.01 { return "<1%" }
+        if p > 0.99 { return ">99%" }
+        return "\(Int((100 * p).rounded()))%"
+    }
     var command: Command? {
         guard ok else { return nil }
         switch kind {

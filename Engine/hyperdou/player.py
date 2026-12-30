@@ -15,6 +15,18 @@ from hyperdou.ftt_model import FTTActorV6
 class HyperDouNetPlayer:
     """Zero-leak 3-seat isolated player supporting pure play and 0/1/2/3 bidding."""
 
+    @classmethod
+    def from_replay(cls, adapter) -> "HyperDouNetPlayer":
+        # 本地固定权重只有 eval_ema，Max 和 Net 的策略网络一致。沿用已核验的
+        # 微步环境与本家时序缓存，直接执行 Net 的贪心策略，不运行 Max 搜索。
+        # 该视图只对这一次 act 有效，下次决策会从公开牌史重新初始化。
+        player = cls.__new__(cls)
+        player.actor = adapter.actor
+        player.env = adapter.ftt_env
+        player.device = adapter.device
+        player.caches_by_seat = adapter.caches_by_seat
+        return player
+
     def __init__(
         self,
         ckpt_path: str | Path,

@@ -4,6 +4,7 @@ struct PlayPanel: View {
     @ObservedObject var desk: Desk
     @State private var confirmReset = false
     @State private var showRoutes = false
+    @State private var confirmNext = false
 
     private let seats: [Seat] = [.left, .me, .right]
 
@@ -44,7 +45,7 @@ struct PlayPanel: View {
         VStack(alignment: .leading, spacing: compact ? 6 : 9) {
             HStack(spacing: 6) {
                 Image(systemName: "suit.spade.fill").foregroundStyle(Felt.gold)
-                Text("HyperDou-Max").font(.system(size: 13, weight: .bold, design: .rounded))
+                ModelPicker(desk: desk).font(.system(size: 13, weight: .bold, design: .rounded))
                 Spacer()
                 if let seconds = desk.secondsLeft {
                     Label("\(seconds) 秒", systemImage: "timer")
@@ -55,41 +56,37 @@ struct PlayPanel: View {
                     .foregroundStyle(Felt.gold).padding(.horizontal, 9).padding(.vertical, 4)
                     .background(.white.opacity(0.11), in: Capsule())
             }
-            Text(desk.decisionTitle)
-                .font(.system(size: compact ? 20 : 24, weight: .bold, design: .rounded))
-                .foregroundStyle(desk.advice.isEmpty ? Color.white : Felt.gold)
-                .minimumScaleFactor(0.60).lineLimit(2)
-                .textSelection(.enabled).help(desk.decisionTitle)
+            HStack(spacing: 7) {
+                Text(desk.decisionTitle)
+                    .font(.system(size: compact ? 19 : 23, weight: .bold, design: .rounded))
+                    .foregroundStyle(desk.advice.isEmpty ? Color.white : Felt.gold)
+                    .minimumScaleFactor(0.60).lineLimit(2)
+                    .textSelection(.enabled).help(desk.decisionTitle)
+                Spacer(minLength: 0)
+                if let estimate = desk.estimate ?? desk.priorEstimate {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(desk.estimate == nil ? "上手估计" : "估算胜率").font(.system(size: 10)).foregroundStyle(.white.opacity(0.74))
+                        Text(estimate).monospacedDigit().font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(Felt.gold)
+                    }.fixedSize().help("DouZero WP 对当前建议或上手已确认动作的本方胜率估计。实际胜率见战绩。")
+                }
+            }
             Text(desk.detail).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.83))
                 .lineLimit(2).fixedSize(horizontal: false, vertical: true).help(desk.detail)
             Rectangle().fill(Color.white.opacity(0.15)).frame(height: 1)
-            HStack(spacing: 8) {
-                Toggle("自动操作", isOn: Binding(get: { desk.automatic }, set: { desk.setAutomatic($0) }))
-                    .toggleStyle(.switch).controlSize(.small).tint(.mint)
-                    .disabled(!desk.automatic && (!desk.live || desk.paused || desk.unsupportedMode != nil))
-                    .help(desk.live ? desk.route.explanation : "连接实时窗口后可开启")
-                Spacer()
-                Button {
-                    showRoutes.toggle()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "cursorarrow.click")
-                        Text(desk.route.label)
-                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold))
-                    }
-                    .foregroundStyle(Color.white).padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain).help(desk.route.explanation)
-                    .popover(isPresented: $showRoutes, arrowEdge: .bottom) { routeOptions }
-            }.font(.system(size: 12, weight: .semibold))
+            automation
             if desk.live {
-                HStack {
-                    Label(
-                        desk.automatic ? "自动操作中" : (desk.clickAllowed ? "仅建议" : "点击未授权"),
-                        systemImage: desk.automatic ? "play.fill" : "hand.raised.fill")
-                    Spacer()
-                    Text("急停  ⌃ ⌥ .").fontWeight(.semibold)
-                }.font(.system(size: 11)).foregroundStyle(.white.opacity(0.77))
+                HStack(spacing: 6) {
+                    Button { desk.showingHistory = true } label: {
+                        Label(GameTotals(games: desk.history.games(in: desk.sessionID)).summary,
+                              systemImage: "chart.bar.fill")
+                    }.buttonStyle(.plain).monospacedDigit().help("本次连线实际战绩")
+                    Spacer(minLength: 2)
+                    if desk.rematch.started > 0 {
+                        Text("续 \(desk.rematch.started) 局").monospacedDigit()
+                    }
+                    Text("急停 ⌃⌥.").fontWeight(.semibold)
+                }.font(.system(size: 11)).foregroundStyle(.white.opacity(0.84)).lineLimit(1)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, compact ? 10 : 13)
@@ -100,6 +97,41 @@ struct PlayPanel: View {
                 startPoint: .topLeading, endPoint: .bottomTrailing)
         )
         .foregroundStyle(.white)
+    }
+
+    private var automation: some View {
+        HStack(spacing: 7) {
+            Toggle("自动操作", isOn: Binding(get: { desk.automatic }, set: { desk.setAutomatic($0) }))
+                .disabled(!desk.automatic && (!desk.live || desk.paused || desk.unsupportedMode != nil))
+                .help(desk.live ? desk.route.explanation : "连接实时窗口后可开启")
+            Spacer(minLength: 0)
+            Toggle("自动续盘", isOn: Binding(get: { desk.rematch.enabled }, set: { on in
+                if on { confirmNext = true } else { desk.setRematch(false) }
+            }))
+            .disabled(!desk.rematch.enabled && !desk.canRematch)
+            .help(desk.rematch.enabled ? desk.rematch.message : "只在结算后代点下一局，开关不跨连线保留")
+            .alert("开启自动续盘？", isPresented: $confirmNext) {
+                Button("取消", role: .cancel) {}
+                Button("开启") { desk.setRematch(true) }
+            } message: {
+                let count = desk.plan.limit == 0 ? "持续至手动关闭" : "最多续 \(desk.plan.limit) 局"
+                Text("使用「\(desk.plan.name)」，\(count)。下一局可能按场次规则扣除游戏豆。急停 ⌃⌥. 会同时关闭出牌和续盘。")
+            }
+            Button(action: desk.openRematchEditor) {
+                Image(systemName: "slider.horizontal.3").frame(width: 22, height: 23)
+                    .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            }.buttonStyle(.plain).help("续盘设置与截图选点").accessibilityLabel("续盘设置")
+            Button { showRoutes.toggle() } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "cursorarrow.click")
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+                }.frame(width: 35, height: 23)
+                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            }.buttonStyle(.plain).help(desk.route.label + " · " + desk.route.explanation)
+                .accessibilityLabel("窗口点击方式，" + desk.route.label)
+                .popover(isPresented: $showRoutes, arrowEdge: .bottom) { routeOptions }
+        }.toggleStyle(.switch).controlSize(.small).tint(.mint)
+        .font(.system(size: 12, weight: .semibold)).lineLimit(1)
     }
 
     private var routeOptions: some View {
@@ -125,7 +157,7 @@ struct PlayPanel: View {
                             in: RoundedRectangle(cornerRadius: 9))
                 }.buttonStyle(.plain)
             }
-            if desk.automatic { Text("切换方式会先停止当前自动操作。").font(.caption).foregroundStyle(Felt.vermilion) }
+            if desk.acceptingInput { Text("切换方式会停止自动操作和跟随此方式的续盘。").font(.caption).foregroundStyle(Felt.vermilion) }
         }.frame(width: 292).padding(15).foregroundStyle(Felt.ink).background(Felt.paper)
     }
 

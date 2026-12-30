@@ -1,4 +1,4 @@
-"""按发布的固定版本准备三份 HyperDou-Max 权重。启动应用和日常对局不会联网。"""
+"""按固定版本准备 HyperDou 和 DouZero 的本地权重。启动应用和日常对局不会联网。"""
 from __future__ import annotations
 
 import argparse
@@ -11,14 +11,25 @@ from urllib.request import urlopen
 
 ENGINE = Path(__file__).resolve().parents[1] / "Engine"
 sys.path.insert(0, str(ENGINE))
-from decision import WEIGHTS
+from model_files import HYPER, DOUZERO
 
 REVISION = "df1e16ebd09de7054aa8a0fac233fa84932fc71f"
 BASE = f"https://huggingface.co/ysyms/HyperDou/resolve/{REVISION}"
 
 
+ZERO_REVISION = "57b3914046c2a0877016b8b8830fd07cf5b0ba08"
+ZERO = f"https://huggingface.co/palemoky/douzero-baselines/resolve/{ZERO_REVISION}/checkpoints"
+
+
+def source_url(name: str) -> str:
+    if name in HYPER:
+        return f"{BASE}/{name}"
+    family, file = name.split("-", 1)
+    return f"{ZERO}/{family}/{file}"
+
+
 def matches(path: Path, digest: str) -> bool:
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return False
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest() == digest
@@ -31,7 +42,7 @@ def main() -> None:
     folder = ENGINE / "weights"
     if not check:
         folder.mkdir(exist_ok=True)
-    for name, digest in WEIGHTS.items():
+    for name, digest in {**HYPER, **DOUZERO}.items():
         dest = folder / name
         if not matches(dest, digest):
             if check or dest.exists() or dest.is_symlink():
@@ -40,7 +51,7 @@ def main() -> None:
             with tempfile.TemporaryDirectory(dir=folder) as temp:
                 candidate = Path(temp) / name
                 print(f"下载 {name}", flush=True)
-                with urlopen(f"{BASE}/{name}", timeout=120) as response, candidate.open("xb") as out:
+                with urlopen(source_url(name), timeout=120) as response, candidate.open("xb") as out:
                     shutil.copyfileobj(response, out)
                 if not matches(candidate, digest):
                     raise SystemExit(f"{name} 下载校验失败")

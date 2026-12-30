@@ -31,6 +31,9 @@ struct Buttons {
     var offered: Set<Command> = []
     var rowEnabled = false
     // 闹钟的颜色随倒计时变化，只用于限时处理，不进入两帧牌面一致性判断。
+    var clockBox: CGRect?
+    var rowWords = [Word]()
+    var reviewed = false
     var clockVisible = false
     var clockUrgent = false
     var secondsLeft: Int?
@@ -39,6 +42,7 @@ struct Buttons {
     var doubles: [Seat: Int] = [:]
     var passes: Set<Seat> = []
     var settlement = false
+    var score = TableScore()
     // 仅用于解除客户端托管，不参加叫分或出牌按钮的判定。
     var cancelManaged: CGRect?
     var words: [Word] = []

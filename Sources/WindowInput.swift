@@ -3,7 +3,7 @@ import ApplicationServices
 import Carbon.HIToolbox
 
 // 定向投递始终绑定系统选择器交付的窗口号和所属进程。切换模式不复用旧的选牌凭据。
-enum InputRoute: String, CaseIterable, Identifiable {
+enum InputRoute: String, CaseIterable, Identifiable, Codable {
     case background, direct, foreground
     var id: String { rawValue }
     var label: String {
@@ -103,6 +103,16 @@ final class WindowInput {
         RunLoop.main.add(timer, forMode: .common)
         checkFocus()
         return armed ? nil : "已停止，无法确认所选窗口"
+    }
+
+    // 续盘与出牌可各自选方式。两者共用一个窗口和急停键，切换监控方式只更新
+    // 焦点条件与帧时间，不重新绑定单击对象，也不允许旧帧沿用上一次就绪凭据。
+    func monitorRoute(_ method: InputRoute) {
+        guard armed, route != method else { return }
+        route = method
+        ready = false
+        deadline = Self.now + 20
+        checkFocus()
     }
 
     func stop() {
@@ -238,7 +248,7 @@ final class WindowInput {
     }
 
     @discardableResult
-    func click(_ point: CGPoint, frame: CGImage) -> ClickAttempt {
+    func click(_ point: CGPoint, frame: CGImage, delivery: InputRoute? = nil) -> ClickAttempt {
         precondition(Thread.isMainThread)
         guard ready, let target, let feed, target == feed.target else { return .stop("所选窗口尚未就绪") }
         guard !pressing, let info = feed.info(for: frame), info.time >= acceptAfter else {
@@ -261,13 +271,16 @@ final class WindowInput {
             Self.foreground(target)
             && NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == Int(target.id)
         guard Self.controlsIdle else { return .wait("等待按键或鼠标松开") }
-        guard inFront || route != .foreground else {
+        let method = delivery ?? route
+        guard inFront || method != .foreground else {
+            // 后台出牌搭配仅前台续盘时，只等待续盘目标切回前台。
+            if delivery != nil && route != .foreground { return .wait("续盘设为仅前台，请切回所选窗口") }
             let reason = "窗口被遮挡、失焦或输入受阻，已停止自动操作"
             return .stop(reason)
         }
         if let issue = dispatchPair(
             target: target, bounds: bounds, position: position, screen: main,
-            command: route == .background && !inFront)
+            command: method == .background && !inFront)
         {
             return .stop(issue)
         }
@@ -355,23 +368,42 @@ extension WindowInput {
             let value = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
                 guard child.isRunning else { return }
-                guard let id = UInt32(value), let screen = NSScreen.screens.first else {
+                guard let id = UInt32(value), id > 0, let screen = NSScreen.screens.first else {
+                    issue = "没有读到自检窗口编号，未发送点击。"
                     child.terminate()
                     return
                 }
                 let target = WindowFeed.Target(id: id, pid: child.processIdentifier, generation: -1)
-                guard let rect = Self.bounds(of: target), abs(rect.width - 258) < 2, abs(rect.height - 102) < 2
-                else {
-                    issue = "未确认独立测试窗口，未发送点击。"
-                    child.terminate()
-                    return
+                // 子进程可在 WindowServer 登记窗口之前写回编号。只轮询这个子进程的
+                // 原窗口，不切换目标，也不重发鼠标事件。超时与点击授权分开提示。
+                func confirmWindow(_ attempts: Int) {
+                    guard child.isRunning, !sent else { return }
+                    guard let rect = Self.bounds(of: target), abs(rect.width - 258) < 2,
+                        abs(rect.height - 102) < 2
+                    else {
+                        if attempts > 0 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                                confirmWindow(attempts - 1)
+                            }
+                        } else {
+                            issue = "独立测试窗口未就绪，未发送点击。请稍后再试。"
+                            child.terminate()
+                        }
+                        return
+                    }
+                    guard Self.hasAccess else {
+                        issue = "本进程的点击权限已失效，请重新检测。"
+                        child.terminate()
+                        return
+                    }
+                    let controller = WindowInput()
+                    issue = controller.dispatchPair(
+                        target: target, bounds: rect, position: CGPoint(x: rect.midX, y: rect.midY),
+                        screen: screen, command: true)
+                    sent = issue == nil
+                    if issue != nil { child.terminate() }
                 }
-                let controller = WindowInput()
-                issue = controller.dispatchPair(
-                    target: target, bounds: rect, position: CGPoint(x: rect.midX, y: rect.midY),
-                    screen: screen, command: true)
-                sent = issue == nil
-                if issue != nil { child.terminate() }
+                confirmWindow(16)
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { if child.isRunning { child.terminate() } }

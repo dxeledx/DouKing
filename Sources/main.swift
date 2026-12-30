@@ -76,6 +76,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         desk.stop()
         SampleStore.flush()
         MaxEngine.shared.shutdown()
+        MaxEngine.standby.shutdown()
     }
 }
 
@@ -87,11 +88,20 @@ if CommandLine.arguments.count == 2 && CommandLine.arguments.last == "--check-co
 
 if CommandLine.arguments.dropFirst().first == "--replay" {
     do {
-        let saved = CommandLine.arguments.count == 4 && CommandLine.arguments.last == "--saved-layout"
-        guard CommandLine.arguments.count == 3 || saved else {
-            throw RoundError("用法：DouKing --replay <局目录或帧目录> [--saved-layout]")
+        let usage = RoundError("用法：DouKing --replay <局目录> [--saved-layout] [--model max_wp|max_adp|net|douzero_wp|douzero_adp]")
+        guard CommandLine.arguments.count >= 3 else { throw usage }
+        var params = CommandLine.arguments.dropFirst(3)
+        var saved = false
+        var model: PlayModel?
+        while let option = params.popFirst() {
+            if option == "--saved-layout", !saved { saved = true }
+            else if option == "--model", model == nil, let value = params.popFirst(),
+                let known = PlayModel(rawValue: value) { model = known }
+            else { throw usage }
         }
-        try Replay.run(URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true), savedLayout: saved)
+        // 未指定模型的旧命令保留 0.9.x 的 ADP 行为，不读取用户界面偏好。
+        try Replay.run(URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true),
+                       savedLayout: saved, model: model ?? .maxADP)
         exit(0)
     } catch {
         FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
@@ -99,7 +109,7 @@ if CommandLine.arguments.dropFirst().first == "--replay" {
     }
 }
 
-// 本地重放公开历史时复用同一条 Max 推理通路，不创建窗口或鼠标事件。
+// 本地重放公开历史时复用同一条本机推理通路，不创建窗口或鼠标事件。
 if CommandLine.arguments.dropFirst().first == "--decide" {
     while let line = readLine() {
         do {

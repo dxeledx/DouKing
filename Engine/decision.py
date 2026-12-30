@@ -2,23 +2,20 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import random
 import sys
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
+from functools import lru_cache
+
+from model_files import HYPER as WEIGHTS, checked
 
 RANKS = dict(zip("3 4 5 6 7 8 9 10 J Q K A 2 小王 大王".split(), [*range(3, 15), 17, 20, 30]))
 LABELS = {v: k for k, v in RANKS.items()}
 DECK = Counter({v: 4 if v < 20 else 1 for v in LABELS})
-WEIGHTS = {
-    "hyperdou_net_v1.0_bf16.pt": "1d83b2e712c660ac5bacb5602fb879327f90e38f343d007ed433382817e7a672",
-    "yomi_ftt_v1.0.pt": "905db1a8ef48b16fa4822749e3807861d88f6261731b51a32ba5b24fd9d57315",
-    "search_value_v1.0.pt": "df3031a1d7da58edae4a31d4ae4f9c04bc14557e4484bc246d442a54449fc3e5",
-}
+POLICIES = ("max_adp", "max_wp", "net", "douzero_wp", "douzero_adp")
 PHASES = ("bidding", "doubling", "playing")
 
 
@@ -30,16 +27,15 @@ class InconsistentSearch(Unavailable):
     """同一公开局面在两种未见牌分配下没有得到一致搜索结果。"""
 
 
-def load_player():
-    # 上游允许省略搜索权重。连线模式要求三个文件完整，不接受悄悄关闭搜索。
-    root = Path(__file__).resolve().parent / "weights"
-    for name, expected in WEIGHTS.items():
-        path = root / name
-        if not path.is_file():
-            raise Unavailable(f"缺少 HyperDou-Max 权重 {name}")
-        with path.open("rb") as file:
-            if hashlib.file_digest(file, "sha256").hexdigest() != expected:
-                raise Unavailable(f"权重校验失败 {name}")
+@lru_cache(maxsize=2)
+def load_player(objective="adp"):
+    # 叫抢、加倍和规则重放共用 Max 环境，每条请求仍独立重建缓存和牌局。
+    if objective not in ("wp", "adp"):
+        raise Unavailable("未知搜索目标")
+    try:
+        files = [checked(name) for name in WEIGHTS]
+    except (ValueError, OSError) as exc:
+        raise Unavailable("请检查 HyperDou 权重是否完整") from exc
     os.environ["TORCH_FORCE_WEIGHTS_ONLY_LOAD"] = "1"
     os.environ.pop("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", None)
     os.environ.setdefault("RAYON_NUM_THREADS", "4")
@@ -47,9 +43,9 @@ def load_player():
     from hyperdou.max_player import HyperDouMaxPlayer
 
     torch.set_num_threads(1)
-    player = HyperDouMaxPlayer(*(root / name for name in WEIGHTS), device="cpu", objective="adp")
+    player = HyperDouMaxPlayer(*files, device="cpu", objective=objective)
     a = player.adapter
-    if a.yomi is None or a.post_value is None or a.open_value is None or not a.enable_midgame_dag:
+    if a.yomi is None or a.post_value is None or a.open_value is None or (objective == "adp" and not a.enable_midgame_dag):
         raise Unavailable("HyperDou-Max 搜索组件未就绪")
     return player
 
@@ -200,7 +196,63 @@ def observe(player, seat, phase):
     return obs, glob, mask, role
 
 
-def evaluate(player, pos, deal):
+class PublicRules:
+    """DouZero 独立进程只需要两套规则重放，不加载另一个模型的权重或搜索表。"""
+
+    def __init__(self):
+        import doudizhu_rs
+
+        self.env = doudizhu_rs.FttSingleEnvV6()
+
+    def reset(self, first, second, third, bottom, mode):
+        from types import SimpleNamespace
+        import doudizhu_rs
+
+        score = "alphadou" if mode == "bid123" else "exponential"
+        rules = doudizhu_rs.DouDizhuEnv(enable_double=mode == "full", allow_super_double=False,
+                                        score_mode=score, seed=2026)
+        rules.reset_with_cards(first, second, third, bottom)
+        if mode == "pure":
+            rules.step([3])
+        self.env.reset_with_cards(first, second, third, bottom, mode=mode)
+        self.adapter = SimpleNamespace(rs_env=rules, ftt_env=self.env)
+
+    def sync_external_action(self, action):
+        rules = self.adapter.rs_env
+        if self.env.done or action not in rules.legal_actions():
+            raise ValueError("非法历史动作")
+        for micro in self.env.encode_external_macro(action):
+            self.env.step_micro(int(micro))
+        rules.step(action)
+
+
+@lru_cache(maxsize=1)
+def public_player():
+    os.environ.setdefault("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "1")
+    import torch
+
+    torch.set_num_threads(1)
+    return PublicRules()
+
+
+def choose(player, pos, legal, policy):
+    # 开局没有 DouZero 出牌输入。统一采用既有的叫分与加倍策略，不伪装成另一模型的结果。
+    if pos.phase != 2 or policy in ("max_wp", "max_adp"):
+        return player.act()
+    if policy == "net":
+        from hyperdou.player import HyperDouNetPlayer
+        return HyperDouNetPlayer.from_replay(player.adapter).act()
+    if policy in ("douzero_wp", "douzero_adp"):
+        from douzero import PublicPlay, scores
+        try:
+            values = scores(PublicPlay.from_position(pos), legal, policy.split("_")[1])
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise Unavailable("DouZero 权重或输入无效，请检查模型") from exc
+        return legal[values.index(max(values))]
+    raise Unavailable("不支持该出牌模型")
+
+
+def evaluate(player, pos, deal, policy):
     player.reset(*deal, mode=pos.mode)
     rules = player.adapter.rs_env
     if pos.prefix is not None:
@@ -213,6 +265,8 @@ def evaluate(player, pos, deal):
         try:
             if actor == pos.seat:
                 visible.append(state)
+            # DouZero 读取单独的公开序列。仍用 Rust 验证每个历史动作，不重复计算 Max 特征。
+            if actor == pos.seat and not policy.startswith("douzero_"):
                 player.sync_own_action(action)
             else:
                 player.sync_external_action(action)
@@ -225,27 +279,27 @@ def evaluate(player, pos, deal):
     if visible[-1][0][::8] != bytes(pos.hand[rank] for rank in LABELS):
         raise Unavailable("网络输入与本家手牌不一致")
     legal = rules.legal_actions()
-    move = sorted(player.act())
+    move = sorted(choose(player, pos, legal, policy))
     if move not in legal:
         raise Unavailable("模型没有返回当前局面的合法动作")
     return visible, move
 
 
-def suggest(player, pos):
+def suggest(player, pos, policy="max_adp"):
     # 每次按已确认记录从头重放，重复收到同一帧不会额外推进局面。
     # 两种符合已知事实的暗牌填法都要得到相同的本家输入与决策。
     deal = pos.deal(False)
-    visible, move = evaluate(player, pos, deal)
+    visible, move = evaluate(player, pos, deal, policy)
     alternate = pos.deal(True)
     if alternate != deal:
-        other_visible, other_move = evaluate(player, pos, alternate)
+        other_visible, other_move = evaluate(player, pos, alternate, policy)
         if visible != other_visible:
             raise Unavailable("两组本家公开输入不一致，等待新画面")
         if move != other_move:
             # 残局搜索有节点预算和共享置换表。仅当公开输入逐步完全相同而返回动作
             # 不同时，倒序复算两次。仍有分歧就舍弃此候选，不能采纳首次返回的某一手。
-            check, again = evaluate(player, pos, alternate)
-            final, move = evaluate(player, pos, deal)
+            check, again = evaluate(player, pos, alternate, policy)
+            final, move = evaluate(player, pos, deal, policy)
             if visible != check or visible != final:
                 raise Unavailable("复算时本家公开输入不一致，等待新画面")
             if again != move:
@@ -351,7 +405,7 @@ def partial_play(player, data):
     if len(candidates) != 3:
         raise Unavailable("无法生成三组不同的合法底牌")
     target = next((m for m in reversed(history[-2:]) if m), [])
-    return recovered_choice(player, candidates, common_plays(hand, [target]))
+    return recovered_choice(player, candidates, common_plays(hand, [target]), data.get("model", "max_adp"))
 
 
 def common_plays(hand, targets):
@@ -373,8 +427,8 @@ def common_plays(hand, targets):
     return common
 
 
-def recovered_choice(player, positions, legal):
-    """历史有缺口时用 Max 对多组可能局面表决。只返回在全部当前目标下都合法的动作。"""
+def recovered_choice(player, positions, legal, policy):
+    """历史有缺口时用所选出牌模型对多组可能局面表决。只返回在全部当前目标下都合法的动作。"""
     # 候选顺序由公开信息固定。按耗时截断会令慢机器只算第一种地主身份，
     # 同一个局面可能得到完全不同的建议。最多三组，重复的快照只算一票。
     distinct = []
@@ -387,7 +441,7 @@ def recovered_choice(player, positions, legal):
     for pos in distinct:
         examined += 1
         try:
-            result = suggest(player, pos)
+            result = suggest(player, pos, policy)
         except InconsistentSearch:
             continue
         checked = True
@@ -434,7 +488,7 @@ def uncertain_play(player, data):
                 raise Unavailable("仅在出牌阶段恢复")
             yield pos
 
-    return recovered_choice(player, positions(), legal)
+    return recovered_choice(player, positions(), legal, data.get("model", "max_adp"))
 
 
 def snapshot_play(player, data):
@@ -533,7 +587,7 @@ def snapshot_play(player, data):
         if not valid:
             raise Unavailable("底牌和当前余量不能组成有效快照")
 
-    return recovered_choice(player, positions(), legal)
+    return recovered_choice(player, positions(), legal, data.get("model", "max_adp"))
 
 
 def contest_choice(player, data):
@@ -593,9 +647,52 @@ def contest_choice(player, data):
                 consensus=len(set(results)) == 1, votes=results.count(bool(value)), scenarios=len(results))
 
 
+def analyze(data):
+    policy = data.get("model", "max_adp")
+    if policy not in POLICIES:
+        raise Unavailable("未知出牌模型")
+    mode = data.get("mode")
+    # 独立备用通道只处理普通出牌或恢复局面。叫牌与加倍仍由开局网络独立负责。
+    special = mode in ("warmup", "call", "rob", "stake", "covered", "snapshot", "partial") or data.get("alternatives") is not None
+    state = None if special else parse(data)
+    zero_play = policy.startswith("douzero_") and (
+        mode in ("warmup", "snapshot", "partial") or data.get("alternatives") is not None
+        or (state is not None and state.phase == 2)
+    )
+    player = public_player() if zero_play else load_player("wp" if policy == "max_wp" else "adp")
+    if mode == "warmup":
+        if policy.startswith("douzero_"):
+            from douzero import model
+            for role in range(3):
+                model(role, policy.split("_")[1])
+        return dict(ok=True, text="ready", model=policy)
+    if mode in ("call", "rob", "stake"):
+        return dict(**contest_choice(player, data), model="opening")
+    if mode == "snapshot" or data.get("alternatives") is not None:
+        reply = snapshot_play(player, data) if mode == "snapshot" else uncertain_play(player, data)
+        return dict(**reply, model=policy)
+    if mode == "partial":
+        return dict(**partial_play(player, data), model=policy)
+    if state is None:
+        kind, value, ranks, text = covered_double(player, data)
+    else:
+        kind, value, ranks, text = suggest(player, state, policy)
+    reply = dict(ok=True, kind=kind, value=value, cards=ranks, text=text,
+                 model=policy if kind == "play" else "opening")
+    if kind == "play":
+        # 所有模型用同一个 WP 参考尺度评估已选动作。缺牌、快照和模拟候选不输出胜率。
+        # 评分只用于显示，独立评估组件不可拖死已经生成的合法动作。
+        try:
+            from douzero import PublicPlay, probability, scores
+            chosen = sorted(RANKS[c] for c in ranks)
+            score, = scores(PublicPlay.from_position(state), [chosen])
+            reply["winEstimate"] = probability(score)
+        except (OSError, ImportError, ValueError, RuntimeError, KeyError):
+            pass
+    return reply
+
+
 def main():
-    player = None
-    # 每行独立请求。合法性错误不会污染下一局，模型权重在同一进程内只装入一次。
     for line in sys.stdin.buffer:
         req_id = 0
         try:
@@ -603,36 +700,7 @@ def main():
             if not isinstance(data, dict) or not integer(data.get("id", 0)):
                 raise Unavailable("请求编号无效")
             req_id = data.get("id", 0)
-            # 在预热界面装入权重，不创建虚构牌局或发送操作。
-            if data.get("mode") == "warmup":
-                if player is None:
-                    player = load_player()
-                print(json.dumps({"id": req_id, "ok": True, "text": "Max ready"}), flush=True)
-                continue
-            if data.get("mode") in ("call", "rob", "stake"):
-                if player is None:
-                    player = load_player()
-                response = contest_choice(player, data)
-                print(json.dumps(dict(id=req_id, **response), ensure_ascii=False), flush=True)
-                continue
-            if data.get("mode") == "snapshot" or data.get("alternatives") is not None:
-                if player is None:
-                    player = load_player()
-                reply = snapshot_play(player, data) if data.get("mode") == "snapshot" else uncertain_play(player, data)
-                print(json.dumps(dict(id=req_id, **reply), ensure_ascii=False), flush=True)
-                continue
-            if data.get("mode") == "partial":
-                if player is None:
-                    player = load_player()
-                reply = partial_play(player, data)
-                print(json.dumps(dict(id=req_id, **reply), ensure_ascii=False), flush=True)
-                continue
-            covered = data.get("mode") == "covered"
-            state = None if covered else parse(data)
-            if player is None:
-                player = load_player()
-            kind, value, ranks, text = covered_double(player, data) if covered else suggest(player, state)
-            reply = dict(ok=True, kind=kind, value=value, cards=ranks, text=text)
+            reply = analyze(data)
         except (json.JSONDecodeError, UnicodeError):
             reply = dict(ok=False, text="请求格式错误")
         except Unavailable as exc:
@@ -640,8 +708,8 @@ def main():
         except (ImportError, OSError):
             reply = dict(ok=False, text="请检查 Python 环境和本机推理组件")
         except Exception as exc:
-            print(f"HyperDou-Max {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            reply = dict(ok=False, text="HyperDou-Max 推理失败，已暂停建议")
+            print(f"DouKing {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            reply = dict(ok=False, text="模型推理失败，已暂停建议")
         print(json.dumps(dict(id=req_id, **reply), ensure_ascii=False), flush=True)
 
 

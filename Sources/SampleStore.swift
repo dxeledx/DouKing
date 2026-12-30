@@ -56,10 +56,12 @@ struct SampleScene: Encodable {
     let secondsLeft: Int?
     let cancelManaged: [CGFloat]?
     let issue: String
+    let score: TableScore?
     let regions: [String: [CGFloat]]
 
     init(_ scene: Scene, regions areas: [String: CGRect]) {
         let e = scene.facts
+        score = scene.buttons.score == TableScore() ? nil : scene.buttons.score
         board = scene.space.frame.sampleBox
         layout = e.layout.rawValue
         layoutPreference = scene.layoutPreference.rawValue

@@ -27,7 +27,7 @@ struct WelcomeDesk: View {
                         VStack(alignment: .leading, spacing: short ? 13 : 18) {
                             HStack(spacing: 7) {
                                 Image(systemName: "cpu")
-                                Text("HyperDou-Max").fontWeight(.semibold)
+                                ModelPicker(desk: desk)
                                 Circle().fill(Color.white.opacity(0.6)).frame(width: 3, height: 3)
                                 Text("本地推理")
                             }

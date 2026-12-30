@@ -51,7 +51,7 @@ enum Replay {
         return result
     }
 
-    static func run(_ directory: URL, savedLayout: Bool = false) throws {
+    static func run(_ directory: URL, savedLayout: Bool = false, model: PlayModel = .maxADP) throws {
         let fm = FileManager.default
         let frames = directory.appendingPathComponent("frames", isDirectory: true)
         let base = fm.fileExists(atPath: frames.path) ? frames : directory
@@ -112,6 +112,7 @@ enum Replay {
                         } else if let hold = observer.block(scene.facts) {
                             report.status = hold
                         } else if var req = observer.round.request {
+                            req.model = model
                             if req != lastRequest {
                                 lastRequest = req
                                 serial += 1
