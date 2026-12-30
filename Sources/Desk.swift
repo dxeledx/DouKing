@@ -243,6 +243,7 @@ final class Desk: ObservableObject {
     private var actionTime: TimeInterval = 0
     private var requestedAt: TimeInterval = 0
     private var lastSelectionTime: TimeInterval = 0
+    private var selectionProof: (frame: Scene, point: CGPoint)?
     private var clockMove = false
     private var key: MoveRequest?
     private var action: ConfirmedAction?
@@ -299,6 +300,13 @@ final class Desk: ObservableObject {
         return scene.buttons.secondsLeft
     }
 
+    var visibleTurn: Seat? {
+        guard !warming, unsupportedMode == nil else { return nil }
+        // 对手数字刚减少、动作尚未落桌时，宁可空着也不高亮旧记录中的行动者。
+        if !unmatchedCounts.isEmpty, lastScene?.facts.turn == nil { return nil }
+        return observer.visibleTurn(lastScene?.facts)
+    }
+
     // 等其他玩家和等待模型是两件不同的事，面板直接显示当前在做什么。
     var decisionTitle: String {
         if paused { return "已定格" }
@@ -315,8 +323,9 @@ final class Desk: ObservableObject {
         if lastScene?.facts.managed == true {
             return automatic ? "正在恢复接管" : "托管中 · 继续记牌"
         }
-        if !unmatchedCounts.isEmpty {
-            return lastScene?.facts.playing == true ? "轮到我 · 正在补记" : "正在核对出牌"
+        if !unmatchedCounts.isEmpty || visibleTurn != round.next {
+            guard let visibleTurn else { return "正在核对出牌" }
+            return visibleTurn == .me ? "轮到我 · 正在补记" : visibleTurn.label + "行动中 · 正在补记"
         }
         if !advice.isEmpty { return advice }
         if !rulesFailure.isEmpty { return "正在重新决策" }
@@ -337,12 +346,14 @@ final class Desk: ObservableObject {
         rulesFailure = ""
         touched = false
         lastSelectionTime = 0
+        selectionProof = nil
         clockMove = false
         lastHold = ""
     }
 
     private func disarm(_ reason: String = "") {
         turnClock = TurnClock()
+        selectionProof = nil
         submittedScene = nil
         if automatic { sampler?.event("stop", reason: reason.isEmpty ? "manual" : reason) }
         input.stop()
@@ -532,6 +543,16 @@ final class Desk: ObservableObject {
             return basis + (automatic ? " · 自动操作" : " · 仅建议")
         }
         guard request.snapshot != nil || request.alternatives != nil || request.mode == "partial" else {
+            if action?.reply.command == .pass, let lead = round.leadSeat,
+                let i = round.plays.lastIndex(where: { !$0.isEmpty })
+            {
+                let seat = lead.next(i)
+                let partner = round.landlord != nil && round.landlord != .me && round.landlord != seat
+                let actor = (partner ? "队友" : "") + seat.label
+                let target = Pack.display(round.plays[i])
+                return actor + "出 " + target
+                    + (lastScene?.facts.forcedPass == true ? " · 牌桌显示要不起" : " · Max 选择不出")
+            }
             return nil
         }
         let next = automatic ? "继续自动操作" : "仅建议"
@@ -786,6 +807,11 @@ final class Desk: ObservableObject {
         note = Self.hint(scene.hand, manual: regions["hand"] != nil)
         if paused { return }
         let prior = recovered == nil ? previous : nil
+        // 松开鼠标之前已在队列里的截图不能确认选牌。资格只留给首次有效回读。
+        let selected = selectionProof
+        if capture > lastSelectionTime || !e.issue.isEmpty || e.managed || e.dragging || e.settlement {
+            selectionProof = nil
+        }
         let priorCapture = previousCapture
         previousCapture = capture
         let stable = !live || (prior.map { scene.matches($0) } ?? false)
@@ -827,7 +853,32 @@ final class Desk: ObservableObject {
         sample(scene, frame, capture, stable: stable, conflict: mismatch)
         if round != observer.round {
             if let sent = pendingMove, sent.before == round {
-                receipt = sent.confirmed(by: observer.round) ? "已从画面确认操作" : "已同步实际牌面"
+                if !sent.confirmed(by: observer.round) {
+                    receipt = "已同步实际牌面"
+                } else if sent.command == .pass {
+                    receipt =
+                        submittedScene?.facts.forcedPass == true
+                        ? "已过牌 · 要不起" : (clockMove ? "已过牌 · 倒计时保护" : "已过牌 · Max 选择")
+                } else if sent.command == .play {
+                    receipt = "已确认出牌 · " + Pack.display(sent.cards)
+                } else {
+                    receipt = "已从画面确认操作"
+                }
+            }
+            if observer.round.initial == round.initial, observer.round.snapshot == round.snapshot,
+                let i = round.inferredPasses.intersection(observer.round.replayedPlays).max(),
+                observer.round.plays.indices.contains(i), let base = observer.round.leadSeat
+            {
+                let info = base.next(i).label + " " + Pack.display(observer.round.plays[i])
+                receipt = "已补回" + info
+                sampler?.event("pass_repaired", reason: info)
+            }
+            if !observer.round.disputedBottom.isEmpty && round.disputedBottom.isEmpty {
+                receipt = "一张底牌待复核 · 按当前牌面继续"
+                sampler?.event("bottom_disputed", reason: "已核对手牌、余量与跟牌目标")
+            } else if !round.disputedBottom.isEmpty && observer.round.bottom == round.disputedBottom {
+                receipt = "已重新核实底牌"
+                sampler?.event("bottom_confirmed")
             }
             if let recovered, observer.round.replayedPlays.count > round.replayedPlays.count {
                 sampler?.event("recovered", reason: recovered.seat.label + " " + Pack.display(recovered.cards))
@@ -942,7 +993,12 @@ final class Desk: ObservableObject {
             refresh()
             return
         }
-        guard scene.permits(command, after: prior) else {
+        let stableAction = scene.permits(command, after: prior)
+        guard
+            stableAction
+                || (command == .play && touched && selected != nil && stamp > lastSelectionTime
+                    && now - lastSelectionTime < 1.5 && recovered == nil)
+        else {
             hold("等待对应按钮与手牌位置稳定", obstruction: true)
             refresh()
             return
@@ -957,6 +1013,16 @@ final class Desk: ObservableObject {
         // 门控在选牌计算期间发生变化时，必须回滚，避免把还没点过的牌当成已经抬起。
         let beforeStep = action
         guard let step = action?.step(frame, scene: scene, observer: observer) else { return }
+        if !stableAction {
+            guard case .select(let next) = step, let selected,
+                scene.permitsNextSelection(from: selected.frame, last: selected.point, next: next)
+            else {
+                action = beforeStep
+                hold("正在复核已选牌和按钮", obstruction: true)
+                refresh()
+                return
+            }
+        }
         func send(_ point: CGPoint, move: SentMove? = nil) -> Bool {
             switch input.click(point, frame: frame) {
             case .posted:
@@ -981,7 +1047,8 @@ final class Desk: ObservableObject {
             previous = nil
             touched = true
             lastSelectionTime = now
-            receipt = "已发送选牌 · 等待抬起"
+            selectionProof = (scene, point)
+            receipt = action?.selectionProgress ?? "正在核对选牌效果"
             show("正在核对选牌效果")
         case .commit(let point, let move):
             lastHold = ""
@@ -1064,6 +1131,7 @@ final class Desk: ObservableObject {
             self.epoch += 1
             self.previous = nil
             self.previousCapture = 0
+            self.selectionProof = nil
             self.skipped.removeAll()
             self.mostRecent = nil
             self.pending = false

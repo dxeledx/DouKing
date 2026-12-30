@@ -33,6 +33,7 @@ struct HandSelection {
     private var taps = 0
     private var unchangedFrames = 0
     private var lastRaised: Set<Int>?
+    private(set) var progress = ""
 
     private static func counts(_ ranks: [String]) -> [String: Int] {
         ranks.reduce(into: [:]) { $0[$1, default: 0] += 1 }
@@ -143,6 +144,13 @@ struct HandSelection {
         lastTap = now
         unchangedFrames = 0
         lastRaised = raised
+        // 客户端可能在第二张 Q 抬起时同时选中第三张 Q 和一张错误的带牌。
+        // 进度只包含从像素确认的牌，不能用已发送的点击数当成选中数。
+        if raised.contains(i) {
+            progress = "正在取消多选的 " + row.ranks[i]
+        } else {
+            progress = "已选 \(raised.count)/\(wanted.count) · 正在选 " + row.ranks[i]
+        }
         return .click(
             CGPoint(
                 x: row.centers[i] / row.size.width,

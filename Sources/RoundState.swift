@@ -115,6 +115,8 @@ struct RoundState: Equatable {
     // 单按钮加倍在翻底之前显示，不等于引擎的三家依次加倍。未公开的结果不能写进 doubles。
     var blindOffer = false
     var missingBottom = false
+    // 底牌缩略图变灰后只差一个点数时保留原读数供复核，估计阶段不把它送给模型。
+    var disputedBottom = [String]()
     var inferredPasses = Set<Int>()
     var inferredPlays = Set<Int>()
     var replayedPlays = Set<Int>()
@@ -326,6 +328,24 @@ struct RoundState: Equatable {
         missingBottom = true
     }
 
+    // 两个读数都能组成合法整局时，先用公开手牌继续。地主已拿到的三张必须
+    // 仍算在 20 张起手内，既不能扣掉也不能在重放时再加一次。
+    mutating func suspendBottom(alternate: [String]) {
+        guard mode == "pure", phase == .play, let lord = landlord, !missingBottom,
+            bottom.count == 3, alternate.count == 3, possibleHistories.isEmpty
+        else { return }
+        var provisional = self
+        provisional.disputedBottom = bottom
+        if lord == .me { provisional.initial = Pack.ordered(initial + bottom) }
+        provisional.bottom = []
+        provisional.missingBottom = true
+        var test = provisional
+        guard (try? test.recoverBottom(alternate)) != nil,
+            test.hand == hand, test.remaining == remaining
+        else { return }
+        self = provisional
+    }
+
     // 后面读清底牌时从同一份起始手牌重放已确认动作。若有冲突，原记录保持原样。
     mutating func recoverBottom(_ cards: [String]) throws {
         guard missingBottom, let lord = landlord, cards.count == 3 else { return }
@@ -335,6 +355,7 @@ struct RoundState: Equatable {
             next.initial = pre
         }
         next.missingBottom = false
+        next.disputedBottom = []
         next.plays = []
         try next.reveal(cards)
         for move in plays { try next.play(move) }

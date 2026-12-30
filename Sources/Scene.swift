@@ -268,6 +268,38 @@ struct Scene {
         return abs(a.midX - b.midX) < 0.009 && abs(a.midY - b.midY) < 0.011
     }
 
+    // 连选多张时，刚点过的一张上下移动是期望的回读。只有它发生一次明确的抬落、
+    // 其余牌角和按钮仍在原位，才可继续选另一张。联动多选、重新点同一张及最终
+    // 提交仍走常规稳定帧检查。此处的两个点来自各自帧的选牌器，不用旧框生成新坐标。
+    func permitsNextSelection(from prior: Scene, last: CGPoint, next: CGPoint) -> Bool {
+        guard !previewOnly, !prior.previewOnly, dimensions == prior.dimensions, space == prior.space,
+            facts == prior.facts, facts.layout == .compact, facts.turn == .me, facts.playing,
+            facts.remaining.count == 3, facts.rowEnabled, facts.issue.isEmpty,
+            !facts.settlement, !facts.managed, !facts.dragging, !facts.forcedPass,
+            buttons.clockVisible, prior.buttons.clockVisible,
+            let now = buttons.targets[.play], let before = prior.buttons.targets[.play],
+            abs(now.midX - before.midX) < 0.006 * space.frame.width,
+            abs(now.midY - before.midY) < 0.007 * space.frame.height,
+            hand.count == prior.hand.count, abs(last.x - next.x) > 0.015 * space.frame.width
+        else { return false }
+        var acknowledged = false
+        var located = false
+        for (old, new) in zip(prior.hand, hand) {
+            guard new.usable, old.usable, new.rank == old.rank, new.red == old.red,
+                abs(old.box.midX - new.box.midX) < 0.004 * space.frame.width
+            else { return false }
+            let shift = abs(old.anchorY - new.anchorY) / space.frame.height
+            if abs(last.x - old.box.midX) < 0.003 * space.frame.width {
+                guard !acknowledged, (0.017...0.069).contains(shift) else { return false }
+                acknowledged = true
+            } else {
+                guard shift < 0.006 else { return false }
+                if abs(next.x - new.box.midX) < 0.003 * space.frame.width { located = true }
+            }
+        }
+        return acknowledged && located
+    }
+
     var marks: [CGRect] {
         table.bottom.map(\.box) + Seat.allCases.flatMap { table.played[$0, default: []].map(\.box) }
     }
@@ -467,6 +499,7 @@ struct ConfirmedAction {
     let state: RoundState
     let reply: MoveReply
     private var selection = HandSelection()
+    var selectionProgress: String { selection.progress }
 
     init(_ state: RoundState, _ reply: MoveReply) {
         self.state = state

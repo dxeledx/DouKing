@@ -131,7 +131,7 @@ struct PlayPanel: View {
 
     private func players(_ compact: Bool) -> some View {
         let unmatched = desk.unmatchedCounts
-        let next = unmatched.isEmpty ? desk.round.next : nil
+        let next = desk.visibleTurn
         let last = desk.round.last
         var remaining = desk.round.remaining
         if let seat = desk.round.finishBadge { remaining[seat] = 0 }

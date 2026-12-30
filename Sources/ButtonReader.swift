@@ -514,8 +514,15 @@ enum ButtonReader {
                     else { return nil }
                     return n
                 }
-                output.secondsLeft =
-                    seconds.count == 1 ? seconds[0] : strip.clockNumber(x: cx, y: cy, radius: radius)
+                // 紧凑桌的“10”常被全屏 OCR 截成左边的“1”。先保留可验证的两位数，
+                // 否则会在“要不起”刚出现时误报最后一秒。
+                let digits = strip.clockNumber(x: cx, y: cy, radius: radius)
+                let word = seconds.count == 1 ? seconds[0] : nil
+                if let digits, digits >= 10, let word, word < 10 {
+                    output.secondsLeft = digits
+                } else {
+                    output.secondsLeft = word ?? digits
+                }
                 if output.secondsLeft != nil { return }
             }
         }

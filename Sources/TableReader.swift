@@ -17,6 +17,7 @@ private struct TablePixels {
     let shade: [UInt8]
     let fadedPaper: [UInt8]
     let header: CGFloat
+    let sideClock: Seat?
     var w: CGFloat { CGFloat(width) }
     var h: CGFloat { CGFloat(height) }
     var bounds: CGRect { CGRect(x: 0, y: 0, width: w, height: h) }
@@ -90,6 +91,44 @@ private struct TablePixels {
             bar = y + 1
         }
         self.header = CGFloat(bar) / CGFloat(height)
+        // 欢乐桌把计时器放在出牌区与头像之间。外侧头像常有橙色圆框，
+        // 也有玩家使用紫色方形表盘，不能用整张图里的金色圆形推断轮次。
+        let gameHeight = CGFloat(height - bar)
+        let cy = CGFloat(bar) + gameHeight * 0.33
+        let radius = min(CGFloat(width) * 0.030, gameHeight * 0.054)
+        func clock(_ center: CGFloat) -> Bool {
+            let cx = center * CGFloat(width)
+            var warm = 0
+            var violet = 0
+            var strokes = 0
+            var lines = 0
+            // 检查同一小块里的表盘面积和中央白色数字。出牌纸、花色、警灯和
+            // “不出”文字都可能盖住这块区域，单独满足颜色或亮度均不足以定座。
+            for row in -16...16 {
+                let y = Int(cy + radius * CGFloat(row) / 16)
+                var stroke = false
+                for col in -16...16 {
+                    let x = Int(cx + radius * CGFloat(col) / 16)
+                    let index = 4 * (y * width + x)
+                    let red = Int(p[index])
+                    let green = Int(p[index + 1])
+                    let blue = Int(p[index + 2])
+                    if red > 163 && green > 62 && red > blue + 57 && green > blue + 21 { warm += 1 }
+                    if red > 125 && blue > 175 && blue > green + 29 && blue > red + 4 && red >= green - 28 {
+                        violet += 1
+                    }
+                    if abs(col) <= 10 && abs(row) <= 7 && red > 204 && green > 198 && blue > 188 {
+                        strokes += 1
+                        stroke = true
+                    }
+                }
+                if stroke { lines += 1 }
+            }
+            return (warm >= 425 || violet >= 345) && (20...220).contains(strokes) && lines >= 7
+        }
+        let left = clock(0.190)
+        let right = clock(0.814)
+        self.sideClock = left == right ? nil : (left ? .left : .right)
     }
 
     func norm(_ rect: CGRect) -> CGRect {
@@ -330,7 +369,9 @@ enum TableReader {
             else { continue }
             var hits = [RankHit]()
             for i in 0..<3 {
-                let unit = r.width / 21.4
+                // 极小窗口中记牌条会与左侧图标连成一块，整条宽度会把第一格推偏。
+                // 此时仍以右边缘为锚，用牌桌净高度估计独立小牌的宽度。
+                let unit = r.width > px.w * 0.475 ? px.h * (1 - px.header) * 0.038 : r.width / 21.4
                 let cx = r.maxX - (3.25 - CGFloat(i) * 1.06) * unit
                 let cell = CGRect(
                     x: cx - unit * 0.483, y: r.minY + r.height * 0.108, width: unit * 0.966,
@@ -338,11 +379,18 @@ enum TableReader {
                 ).integral.intersection(px.bounds)
                 guard !cell.isEmpty else { break }
                 let row = RankReader.read(image, region: px.norm(cell), custom: custom)
+                var narrow: RankHit?
                 if row.count == 1, let rank = row.first, rank.score >= 0.72,
                     rank.box.height * px.h > 0.28 * r.height
                 {
-                    hits.append(rank)
-                    continue
+                    // 小窗会把 Q 的尾部抹掉，也会把 10 的两笔分开，只留下像 8 的右半边。
+                    // 重读完整牌角，只有多档阈值支持且整体字形更清晰时才推翻原读数。
+                    if rank.sample.aspect < 0.72 && (rank.rank == "10" || rank.score < 0.86) {
+                        narrow = rank
+                    } else {
+                        hits.append(rank)
+                        continue
+                    }
                 }
                 // 已打出的底牌会被淡化为灰字。分隔线比灰字还深，必须先裁去边框，
                 // 再在原点数的位置检查完整字形，不能把整张白卡送去做相似度比较。
@@ -352,7 +400,11 @@ enum TableReader {
                 ).integral.intersection(px.bounds)
                 guard !core.isEmpty else { break }
                 var best: RankHit?
-                for threshold: UInt8 in [145, 175, 193, 210, 217, 221, 224, 228] {
+                var queenVotes = 0
+                var tenVotes = 0
+                var loopVotes = [String: Int]()
+                // 小字的暗笔画会先于淡灰色花色显现，单独检查中低亮度有助于保住 10 的细竖笔。
+                for threshold: UInt8 in [108, 122, 134, 145, 157, 165, 175, 193, 210, 217, 221, 224, 228] {
                     var rect = CGRect.null
                     for y in Int(core.minY)..<Int(core.maxY) {
                         for x in Int(core.minX)..<Int(core.maxX) where px.shade[y * px.width + x] < threshold {
@@ -366,12 +418,39 @@ enum TableReader {
                     let (name, score) = sample.match(learned: custom)
                     let (printed, quality) = sample.match()
                     let result = score > 0.93 ? (name, score) : (printed, quality)
+                    if printed == "Q" && quality >= 0.80 { queenVotes += 1 }
+                    // 压缩后 6 和 9 的开口可能粘连成 8。仅在多次重读都能看清开口时改判。
+                    if (printed == "6" || printed == "9") && quality >= 0.80 {
+                        loopVotes[printed, default: 0] += 1
+                    }
+                    if printed == "10", quality >= 0.77, let narrow,
+                        rect.width > 1.22 * narrow.box.width * px.w,
+                        rect.width > 0.69 * rect.height
+                    {
+                        tenVotes += 1
+                    }
                     if result.1 > max(best?.score ?? 0, 0.75), Pack.ranks.contains(result.0) {
                         best = RankHit(
                             rank: result.0, box: px.norm(rect), red: false, sample: sample, score: result.1)
                     }
                 }
-                if let best { hits.append(best) }
+                if let narrow {
+                    guard let best, best.score > narrow.score,
+                        (narrow.rank == "10" && best.rank == "Q" && queenVotes >= 2)
+                            || (best.rank == "10" && tenVotes >= 2)
+                            || (narrow.rank == "8" && loopVotes[best.rank, default: 0] >= 4
+                                && best.score >= 0.86 && best.score - narrow.score > 0.04)
+                    else {
+                        hits.append(narrow)
+                        continue
+                    }
+                    hits.append(
+                        RankHit(
+                            rank: best.rank, box: best.box, red: narrow.red, sample: best.sample,
+                            score: best.score))
+                } else if let best {
+                    hits.append(best)
+                }
             }
             if hits.count == 3 && Pack.valid(hits.map(\.rank)) { return hits }
         }
@@ -955,6 +1034,7 @@ enum TableReader {
 
     private static func turn(_ px: TablePixels, buttons: Buttons) -> Seat? {
         if !buttons.targets.isEmpty || buttons.rowEnabled { return .me }
+        if buttons.layout == .compact { return px.sideClock }
         let timers = px.components(
             px.amber, minHeight: Int(px.h * 0.063), maxHeight: Int(px.h * 0.166), maxY: px.height)
         var votes = Set<Seat>()
@@ -1036,7 +1116,7 @@ enum TableReader {
                     value = value * 10 + digit
                     confidence = min(confidence, score)
                 }
-                if (1...20).contains(value), confidence > 0.685, String(value).count == parts.count {
+                if (0...20).contains(value), confidence > 0.685, String(value).count == parts.count {
                     scores[value, default: 0] += confidence
                 }
             }
@@ -1048,8 +1128,8 @@ enum TableReader {
             return first.key
         }
         var seats = [Seat: Int]()
-        if let left = number(0.1176), left > 0 { seats[.left] = left }
-        if let right = number(0.8837), right > 0 { seats[.right] = right }
+        seats[.left] = number(0.1176)
+        seats[.right] = number(0.8837)
         return seats
     }
 
@@ -1059,8 +1139,14 @@ enum TableReader {
     )
         -> [Seat: Int]
     {
-        let compact = buttons.layout == .compact ? compactCounters(px, words: buttons.words) : [:]
-        var result = compact.count == 2 ? compact : mirroredCounts(px, buttons: buttons, played: played)
+        var compact = buttons.layout == .compact ? compactCounters(px, words: buttons.words) : [:]
+        // 一家出完时仍需读到另一家的余量。非结算画面上的 0 必须有本席亮出的牌支持，
+        // 后续还要用这手牌的张数和牌型核实，不能见到 0 就直接结束。
+        for seat in [Seat.left, .right]
+        where compact[seat] == 0 && !buttons.settlement
+            && (played[seat] ?? []).isEmpty
+        { compact[seat] = nil }
+        var result = compact.isEmpty ? mirroredCounts(px, buttons: buttons, played: played) : compact
         for side in [Seat.left, .right] {
             guard let roi = regions[side == .left ? "leftCount" : "rightCount"] else { continue }
             // 用户往往会把整块头像徽标一起框入。只要实际数字还在框内，优先沿用
